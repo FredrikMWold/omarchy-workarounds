@@ -5,23 +5,23 @@ import Quickshell
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
-import "."
 
 FocusScope {
   id: root
+  required property var tracker
   signal dismiss()
   property string currentId: ""
   property bool editing: false
-  readonly property var entry: Tracker.snapshot.entries.find(e => e.id === currentId) || null
-  readonly property string problem: Tracker.error || Tracker.snapshot.error || ""
+  readonly property var entry: root.tracker.snapshot.entries.find(e => e.id === currentId) || null
+  readonly property string problem: root.tracker.error || root.tracker.snapshot.error || ""
   implicitHeight: layout.implicitHeight
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   function navigate(key) {
     editing = false
     currentId = key
-    Tracker.error = ""
-    Tracker.feedback = ""
+    root.tracker.error = ""
+    root.tracker.feedback = ""
     scroll.contentItem.contentY = 0
     root.forceActiveFocus()
   }
@@ -46,7 +46,7 @@ FocusScope {
     titleField.forceActiveFocus()
   }
   function save() {
-    Tracker.run({action: "save", id: currentId, title: titleField.text, stage: form.stage,
+    root.tracker.run({action: "save", id: currentId, title: titleField.text, stage: form.stage,
       notes: notes.value, links: links.value, packages: packages.value, change: change.value,
       targets: targets.value, rollback: rollback.value, verify: verify.value})
   }
@@ -56,7 +56,7 @@ FocusScope {
     dismiss()
   }
   Connections {
-    target: Tracker
+    target: root.tracker
     function onSaved(key) { if (root.editing) root.navigate(key) }
   }
   Keys.onEscapePressed: back()
@@ -80,7 +80,7 @@ FocusScope {
   }
   component Action: Button {
     focusable: true
-    enabled: !Tracker.busy
+    enabled: !root.tracker.busy
     opacity: enabled ? 1 : 0.5
     fontSize: Style.font.bodySmall
   }
@@ -138,8 +138,8 @@ FocusScope {
       }
       Action {
         visible: !root.editing
-        text: strings.t(Tracker.busy ? "checking" : "check")
-        onClicked: Tracker.run({action: "check"})
+        text: strings.t(root.tracker.busy ? "checking" : "check")
+        onClicked: root.tracker.run({action: "check"})
       }
       Action {
         bordered: true
@@ -148,8 +148,8 @@ FocusScope {
       }
     }
     Label {
-      visible: !!root.problem || !!Tracker.feedback
-      text: root.problem || Tracker.feedback ? strings.t(root.problem || Tracker.feedback) : ""
+      visible: !!root.problem || !!root.tracker.feedback
+      text: root.problem || root.tracker.feedback ? strings.t(root.problem || root.tracker.feedback) : ""
       color: root.problem ? Commons.Color.urgent : Commons.Color.accent
       font.pixelSize: Style.font.bodySmall
     }
@@ -170,11 +170,11 @@ FocusScope {
           visible: !root.entry && !root.editing
           Layout.fillWidth: true
           Caption {
-            visible: !Tracker.snapshot.entries.length
-            text: strings.t(Tracker.busy ? "checking" : "empty")
+            visible: !root.tracker.snapshot.entries.length
+            text: strings.t(root.tracker.busy ? "checking" : "empty")
           }
           Repeater {
-            model: Tracker.snapshot.entries
+            model: root.tracker.snapshot.entries
             delegate: Rectangle {
               id: tile
               required property var modelData
@@ -226,7 +226,7 @@ FocusScope {
             Heading { text: strings.t("updates") }
             Action {
               text: strings.t("read")
-              onClicked: Tracker.run({action: "read", id: root.currentId})
+              onClicked: root.tracker.run({action: "read", id: root.currentId})
             }
           }
           Repeater {
@@ -241,7 +241,7 @@ FocusScope {
             Heading { text: strings.t("fix") }
             Action {
               text: strings.t("handoff")
-              onClicked: Tracker.run({action: "copy", id: root.currentId})
+              onClicked: root.tracker.run({action: "copy", id: root.currentId})
             }
           }
           Caption { visible: !detail.record.fix.change; text: strings.t("noFix") }
@@ -269,9 +269,9 @@ FocusScope {
               }
             }
             Action {
-              visible: detail.record.links.some(ref => Tracker.snapshot.threads[ref]?.subscription !== "SUBSCRIBED")
+              visible: detail.record.links.some(ref => root.tracker.snapshot.threads[ref]?.subscription !== "SUBSCRIBED")
               text: strings.t("subscribeAll")
-              onClicked: Tracker.run({action: "subscribe", id: root.currentId, enabled: true})
+              onClicked: root.tracker.run({action: "subscribe", id: root.currentId, enabled: true})
             }
           }
           Repeater {
@@ -279,7 +279,7 @@ FocusScope {
             delegate: RowLayout {
               id: threadRow
               required property string modelData
-              readonly property var thread: Tracker.snapshot.threads[modelData] || ({})
+              readonly property var thread: root.tracker.snapshot.threads[modelData] || ({})
               readonly property bool subscribed: thread.subscription === "SUBSCRIBED"
               Layout.fillWidth: true
               ColumnLayout {
@@ -300,13 +300,13 @@ FocusScope {
                   }
                 }
                 Caption {
-                  text: Tracker.snapshot.failed.includes(threadRow.modelData) || !threadRow.thread.kind
+                  text: root.tracker.snapshot.failed.includes(threadRow.modelData) || !threadRow.thread.kind
                     ? strings.t("unavailable") : strings.t("threadState").arg(strings.t(threadRow.thread.kind)).arg(strings.t(threadRow.thread.state))
                 }
               }
               Action {
                 text: strings.t(threadRow.subscribed ? "unsubscribe" : "subscribe")
-                onClicked: Tracker.run({action: "subscribe", id: root.currentId, ref: threadRow.modelData,
+                onClicked: root.tracker.run({action: "subscribe", id: root.currentId, ref: threadRow.modelData,
                   enabled: !threadRow.subscribed})
               }
             }
@@ -321,7 +321,7 @@ FocusScope {
               Layout.fillWidth: true
               Label {
                 font.pixelSize: Style.font.bodySmall
-                text: strings.t("version").arg(packageRow.modelData).arg(Tracker.snapshot.versions[packageRow.modelData] || strings.t("notInstalled"))
+                text: strings.t("version").arg(packageRow.modelData).arg(root.tracker.snapshot.versions[packageRow.modelData] || strings.t("notInstalled"))
               }
               Caption {
                 Layout.fillWidth: false
@@ -370,13 +370,13 @@ FocusScope {
     RowLayout {
       visible: !root.editing
       Caption {
-        text: Tracker.snapshot.lastCheck ? strings.t("checked").arg(new Date(Tracker.snapshot.lastCheck * 1000)
+        text: root.tracker.snapshot.lastCheck ? strings.t("checked").arg(new Date(root.tracker.snapshot.lastCheck * 1000)
           .toLocaleString(Qt.locale(Commons.I18n.formatLocale), Locale.ShortFormat)) : strings.t("notChecked")
       }
       Action {
-        text: strings.t(Tracker.snapshot.daily ? "dailyOn" : "dailyOff")
-        selected: Tracker.snapshot.daily
-        onClicked: Tracker.run({action: "daily", enabled: !Tracker.snapshot.daily})
+        text: strings.t(root.tracker.snapshot.daily ? "dailyOn" : "dailyOff")
+        selected: root.tracker.snapshot.daily
+        onClicked: root.tracker.run({action: "daily", enabled: !root.tracker.snapshot.daily})
       }
     }
   }

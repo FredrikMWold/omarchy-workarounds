@@ -8,12 +8,13 @@ import "."
 Item {
   id: root
   property var shell: null
+  property var service: null
   property bool opened: false
 
   function open(payloadJson) {
     opened = true
     Qt.callLater(function() {
-      if (root.opened) registry.forceActiveFocus()
+      if (root.opened && registry.item) registry.item.forceActiveFocus()
     })
   }
   function close() { opened = false }
@@ -39,21 +40,26 @@ Item {
       anchors.centerIn: parent
       width: Math.max(1, Math.min(Style.space(580), parent.width - 2 * Style.gapsOut))
       height: Math.max(1, Math.min(parent.height - 2 * Style.gapsOut, Style.space(820),
-        registry.implicitHeight + contentTopInset + contentBottomInset))
+        (registry.item ? registry.item.implicitHeight : 0) + contentTopInset + contentBottomInset))
       padding: Style.spacing.popupPadding
       color: Commons.Color.popups.background
       borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, Style.space(2)))
       radius: Style.cornerRadius
 
       MouseArea { anchors.fill: parent }
-      Registry {
+      Loader {
         id: registry
+        active: !!root.service
+        focus: true
         anchors.fill: parent
         anchors.leftMargin: parent.contentLeftInset
         anchors.rightMargin: parent.contentRightInset
         anchors.topMargin: parent.contentTopInset
         anchors.bottomMargin: parent.contentBottomInset
-        onDismiss: root.dismiss()
+        sourceComponent: Registry {
+          tracker: root.service
+          onDismiss: root.dismiss()
+        }
       }
     }
   }

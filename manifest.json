@@ -2,10 +2,12 @@
   "schemaVersion": 1,
   "id": "fredrik.workarounds",
   "name": "Workarounds",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "author": "Fredrik",
   "description": "Track local workarounds, GitHub issues, pull requests and fixed package versions",
-  "kinds": ["panel"],
-  "keepLoaded": true,
-  "entryPoints": { "panel": "Workarounds.qml" }
+  "kinds": ["panel", "service"],
+  "entryPoints": {
+    "panel": "Panel.qml",
+    "service": "Service.qml"
+  }
 }

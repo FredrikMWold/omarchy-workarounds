@@ -4,7 +4,40 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import launcher
 import tracker
+
+
+class LauncherTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.path = Path(temp.name) / "applications" / launcher.TEMPLATE.name
+
+    def test_installs_and_updates_managed_launcher(self):
+        launcher.install(self.path)
+        self.assertEqual(self.path.read_bytes(), launcher.TEMPLATE.read_bytes())
+        self.path.write_bytes(b"[Desktop Entry]\nName=Old\n" + launcher.MARKER + b"\n")
+        launcher.install(self.path)
+        self.assertEqual(self.path.read_bytes(), launcher.TEMPLATE.read_bytes())
+
+    def test_adopts_only_unmodified_legacy_launcher(self):
+        self.path.parent.mkdir()
+        legacy = launcher.TEMPLATE.read_bytes().split(b"TryExec=")[0]
+        custom = legacy.replace(b"Name=Workarounds", b"Name=My fixes")
+        self.path.write_bytes(custom)
+        launcher.install(self.path)
+        self.assertEqual(self.path.read_bytes(), custom)
+        self.path.write_bytes(legacy)
+        launcher.install(self.path)
+        self.assertEqual(self.path.read_bytes(), launcher.TEMPLATE.read_bytes())
+
+    def test_leaves_symlinks_alone(self):
+        self.path.parent.mkdir()
+        self.path.symlink_to("other.desktop")
+        launcher.install(self.path)
+        self.assertTrue(self.path.is_symlink())
+        self.assertFalse(self.path.exists())
 
 
 class TrackerTests(unittest.TestCase):
@@ -62,6 +95,20 @@ class TrackerTests(unittest.TestCase):
         with patch("tracker.time.time", return_value=data["lastAttempt"] + 90000):
             tracker.run({"action": "load"})
         self.fetch.assert_not_called()
+
+    def test_background_load_checks_once_when_due_and_preserves_the_fix(self):
+        data = tracker.run(self.request)["data"]
+        self.fetch.reset_mock()
+        with patch("tracker.time.time", return_value=data["lastAttempt"] + 86399):
+            self.assertEqual(tracker.run({"action": "load"})["data"], data)
+        self.fetch.assert_not_called()
+        self.fetch.return_value["org/tool#42"]["state"] = "MERGED"
+        with patch("tracker.time.time", return_value=data["lastAttempt"] + 86400):
+            result = tracker.run({"action": "load"})
+            self.assertEqual(result["changes"], 1)
+            self.assertEqual(result["data"]["entries"][0]["fix"], data["entries"][0]["fix"])
+            self.assertEqual(tracker.run({"action": "load"})["changes"], 0)
+        self.fetch.assert_called_once_with(["org/tool#42"])
 
     def test_subscription_requires_confirmation_from_github(self):
         key = tracker.run(self.request)["selected"]

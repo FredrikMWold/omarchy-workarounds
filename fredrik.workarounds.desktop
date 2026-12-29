@@ -7,3 +7,5 @@ Icon=applications-utilities
 Terminal=false
 Categories=Utility;
 Keywords=Omarchy;GitHub;Fixes;Issues;Patches;
+TryExec=omarchy-shell
+X-Fredrik-Workarounds-Managed=true

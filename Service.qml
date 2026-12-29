@@ -1,5 +1,3 @@
-pragma Singleton
-
 import QtQuick
 import Quickshell
 import Quickshell.Io
@@ -13,6 +11,8 @@ Item {
   property string feedback: ""
   readonly property bool busy: worker.running
   readonly property bool tracking: snapshot.entries.some(e => e.stage !== "resolved")
+  readonly property string launcher: (Quickshell.env("XDG_DATA_HOME") || Quickshell.env("HOME") + "/.local/share")
+                                     + "/applications/fredrik.workarounds.desktop"
   signal saved(string key)
 
   function run(request) {
@@ -25,7 +25,28 @@ Item {
     worker.running = true
   }
 
-  Component.onCompleted: run({action: "load"})
+  Component.onCompleted: {
+    launcherInstall.running = true
+    run({action: "load"})
+  }
+
+  Process {
+    id: launcherInstall
+    command: ["/usr/bin/python3", "-B", decodeURIComponent(String(Qt.resolvedUrl("launcher.py")).replace(/^file:\/\//, "")), root.launcher]
+    onExited: function(code) {
+      if (code !== 0) console.warn("Workarounds: could not install the launcher")
+    }
+  }
+
+  // Reloads destroy services too. Check the live registry, and keep the cleanup
+  // self-contained since the plugin directory may already have been removed.
+  Component.onDestruction: {
+    Quickshell.execDetached(["sh", "-c",
+      `omarchy-shell shell listPlugins | jq -e 'type == "array" and all(.[]; .id != "fredrik.workarounds" or .enabled == false)' >/dev/null || exit 0
+       [ -f "$1" ] && [ ! -L "$1" ] && grep -Fxq 'X-Fredrik-Workarounds-Managed=true' "$1" && rm -- "$1"`,
+      "workarounds-cleanup", root.launcher])
+  }
+
   Timer {
     interval: 1800000
     repeat: true
@@ -42,7 +63,7 @@ Item {
       write(payload)
       stdinEnabled = false
     }
-    stdout: StdioCollector { onStreamFinished: worker.result = text }
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: worker.result = text }
     onExited: function(code) {
       try {
         const reply = JSON.parse(result)
