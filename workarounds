@@ -1,0 +1,3 @@
+#!/bin/sh
+# Managed by fredrik.workarounds
+exec /usr/bin/python3 -B "${XDG_CONFIG_HOME:-$HOME/.config}/omarchy/plugins/fredrik.workarounds/agent.py" "$@"

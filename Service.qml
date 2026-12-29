@@ -9,6 +9,8 @@ Item {
   property var snapshot: ({ entries: [], threads: {}, versions: {}, failed: [], daily: true })
   property string error: ""
   property string feedback: ""
+  readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state")
+                                    + "/omarchy/workarounds"
   readonly property bool busy: worker.running
   readonly property bool tracking: snapshot.entries.some(e => e.stage !== "resolved")
   readonly property string launcher: (Quickshell.env("XDG_DATA_HOME") || Quickshell.env("HOME") + "/.local/share")
@@ -17,8 +19,10 @@ Item {
 
   function run(request) {
     if (busy) return
-    error = ""
-    feedback = ""
+    if (request.action !== "snapshot") {
+      error = ""
+      feedback = ""
+    }
     worker.payload = JSON.stringify(request)
     worker.result = ""
     worker.stdinEnabled = true
@@ -34,7 +38,7 @@ Item {
     id: launcherInstall
     command: ["/usr/bin/python3", "-B", decodeURIComponent(String(Qt.resolvedUrl("launcher.py")).replace(/^file:\/\//, "")), root.launcher]
     onExited: function(code) {
-      if (code !== 0) console.warn("Workarounds: could not install the launcher")
+      if (code !== 0) console.warn("Workarounds: could not install launcher or agent files")
     }
   }
 
@@ -43,8 +47,34 @@ Item {
   Component.onDestruction: {
     Quickshell.execDetached(["sh", "-c",
       `omarchy-shell shell listPlugins | jq -e 'type == "array" and all(.[]; .id != "fredrik.workarounds" or .enabled == false)' >/dev/null || exit 0
-       [ -f "$1" ] && [ ! -L "$1" ] && grep -Fxq 'X-Fredrik-Workarounds-Managed=true' "$1" && rm -- "$1"`,
-      "workarounds-cleanup", root.launcher])
+       remove_owned() {
+         [ -f "$1" ] && [ ! -L "$1" ] && grep -Fxq -- "$2" "$1" && rm -- "$1"
+       }
+       remove_owned "$1" 'X-Fredrik-Workarounds-Managed=true'
+       sleep 1
+       [ ! -d "$2" ] || exit 0
+       remove_owned "$HOME/.local/bin/workarounds" '# Managed by fredrik.workarounds'
+       [ ! -L "$HOME/.agents/skills/omarchy-workarounds" ] && remove_owned "$HOME/.agents/skills/omarchy-workarounds/SKILL.md" '<!-- Managed by fredrik.workarounds -->'`,
+      "workarounds-cleanup", root.launcher, decodeURIComponent(String(Qt.resolvedUrl(".")).replace(/^file:\/\//, ""))])
+  }
+
+  FileView {
+    path: root.stateDir + "/registry.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: {
+      reload()
+      syncRegistry.restart()
+    }
+  }
+
+  Timer {
+    id: syncRegistry
+    interval: 150
+    onTriggered: {
+      if (root.busy) restart()
+      else root.run({action: "snapshot"})
+    }
   }
 
   Timer {

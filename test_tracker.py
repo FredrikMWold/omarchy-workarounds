@@ -1,9 +1,11 @@
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import agent
 import launcher
 import tracker
 
@@ -39,6 +41,23 @@ class LauncherTests(unittest.TestCase):
         self.assertTrue(self.path.is_symlink())
         self.assertFalse(self.path.exists())
 
+    def test_agents_require_opt_in_and_restore_cli_from_synced_skill(self):
+        home = self.path.parent.parent
+        cli = home / ".local/bin/workarounds"
+        skill = home / ".agents/skills/omarchy-workarounds/SKILL.md"
+        launcher.agents(home)
+        self.assertFalse(skill.exists())
+        self.assertFalse(cli.exists())
+        launcher.agents(home, opt_in=True)
+        self.assertIn(launcher.SKILL_MARKER, skill.read_bytes())
+        cli.unlink()
+        launcher.agents(home)
+        self.assertTrue(cli.stat().st_mode & 0o100)
+        cli.write_text("user command")
+        with self.assertRaises(SystemExit):
+            launcher.agents(home)
+        self.assertEqual(cli.read_text(), "user command")
+
 
 class TrackerTests(unittest.TestCase):
     def setUp(self):
@@ -56,6 +75,65 @@ class TrackerTests(unittest.TestCase):
                             rollback="Remove only the override", verify="Check after restart",
                             links="https://github.com/Org/tool/pull/42#comment org/tool#42",
                             packages="tool>=1.0-10")
+
+    def cli(self, *args, payload=None):
+        return agent.execute(agent.parser().parse_args(args), io.StringIO(json.dumps(payload)))
+
+    def test_agent_registration_review_and_verified_resolution(self):
+        target = tracker.STATE / "override.conf"
+        target.write_text("changed")
+        entry = self.cli("add", payload={"title": "Wake", "links": ["org/tool#42"], "packages": {"tool": "1.0-10"}})
+        key = entry["id"]
+        self.assertEqual(self.cli("list", "--active"), [])
+        fix = dict(change="override", targets=[str(target), "tool.service"], rollback="restore",
+                   verify="wake test", original="backup path")
+        self.cli("fix", key, "--hash", str(target), payload=fix)
+        self.cli("update", key, payload={"notes": "reproduced"})
+        self.fetch.assert_not_called()
+        self.assertEqual(self.cli("list", "--active")[0]["id"], key)
+        self.assertEqual(self.cli("review")[0]["drift"][str(target)], "unchanged")
+        target.write_text("unrelated edit")
+        self.fetch.return_value["org/tool#42"]["state"] = "MERGED"
+        self.versions.return_value = {"tool": "1.0-11"}
+        self.cli("check")
+        review = self.cli("review")[0]
+        self.assertEqual(review["signals"], ["org/tool#42", "tool>=1.0-10"])
+        self.assertEqual(review["drift"][str(target)], "modified")
+        self.assertEqual(review["fix"]["original"], "backup path")
+        self.assertEqual(review["stage"], "active")
+        self.cli("resolve", key, "--verified", payload={"verification": "woke twice"})
+        resolved = self.cli("show", key)
+        self.assertEqual(resolved["resolution"]["verification"], "woke twice")
+        self.assertGreaterEqual(resolved["resolution"]["at"], resolved["fix"]["appliedAt"])
+        self.assertEqual(resolved["fix"], review["fix"])
+        self.assertEqual(self.cli("review"), [])
+        self.assertEqual(target.read_text(), "unrelated edit")
+
+    def test_invalid_agent_patch_and_stale_panel_save_cannot_overwrite_changes(self):
+        original = tracker.run(self.request)["data"]["entries"][0]
+        key = original["id"]
+        with self.assertRaises(tracker.Problem):
+            self.cli("fix", key, "--hash", "/unrelated", payload={
+                "change": "new", "targets": ["tool.service"], "rollback": "undo", "verify": "test"})
+        with self.assertRaises(tracker.Problem):
+            self.cli("update", key, payload={"stage": "resolved"})
+        with self.assertRaises(tracker.Problem):
+            self.cli("resolve", key, "--verified", payload={"verification": ""})
+        self.assertEqual(self.cli("show", key)["fix"], original["fix"])
+        self.cli("update", key, payload={"notes": "new findings"})
+        with self.assertRaisesRegex(tracker.Problem, "stale"):
+            tracker.run({**self.request, "id": key, "expected": original})
+        snapshot = tracker.run({"action": "snapshot"})
+        self.assertEqual(snapshot["data"]["entries"][0]["notes"], "new findings")
+
+    def test_legacy_record_survives_agent_update_without_inventing_a_date(self):
+        record = tracker.run(self.request)["data"]["entries"][0]
+        with tracker.registry() as data:
+            del data["entries"][0]["fix"]["appliedAt"]
+        updated = self.cli("update", record["id"], payload={"packages": {"tool": "2.0"}})
+        self.assertNotIn("appliedAt", updated["fix"])
+        self.assertEqual(updated["fix"]["rollback"], self.request["rollback"])
+        self.assertEqual(updated["links"], ["org/tool#42"])
 
     def test_handoff_and_rollback_are_local_and_survive_resolution(self):
         result = tracker.run(self.request)

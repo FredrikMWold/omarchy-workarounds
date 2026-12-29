@@ -5,6 +5,7 @@ import Quickshell
 import qs.Commons
 import qs.Commons as Commons
 import qs.Ui
+import "Agent.js" as Agent
 
 FocusScope {
   id: root
@@ -12,6 +13,7 @@ FocusScope {
   signal dismiss()
   property string currentId: ""
   property bool editing: false
+  property var editingRecord: null
   readonly property var entry: root.tracker.snapshot.entries.find(e => e.id === currentId) || null
   readonly property string problem: root.tracker.error || root.tracker.snapshot.error || ""
   implicitHeight: layout.implicitHeight
@@ -32,6 +34,7 @@ FocusScope {
   }
   function edit() {
     const e = entry
+    editingRecord = e
     titleField.text = e ? e.title : ""
     notes.value = e ? e.notes : ""
     links.value = e ? e.links.join("\n") : ""
@@ -46,9 +49,15 @@ FocusScope {
     titleField.forceActiveFocus()
   }
   function save() {
-    root.tracker.run({action: "save", id: currentId, title: titleField.text, stage: form.stage,
+    root.tracker.run({action: "save", id: currentId, expected: editingRecord, title: titleField.text, stage: form.stage,
       notes: notes.value, links: links.value, packages: packages.value, change: change.value,
       targets: targets.value, rollback: rollback.value, verify: verify.value})
+  }
+  function askAgent(action) {
+    const prompt = Agent.prompt(action, currentId)
+    if (!prompt) return
+    Quickshell.execDetached(["omarchy-agent-prompt", prompt])
+    dismiss()
   }
   function openThread(ref, kind) {
     if (!/^[a-z0-9-]+\/[a-z0-9_.-]+#[1-9][0-9]*$/.test(ref)) return
@@ -169,6 +178,11 @@ FocusScope {
         ColumnLayout {
           visible: !root.entry && !root.editing
           Layout.fillWidth: true
+          Action {
+            visible: root.tracker.snapshot.entries.length > 0
+            text: strings.t("reviewAll")
+            onClicked: root.askAgent("reviewAll")
+          }
           Caption {
             visible: !root.tracker.snapshot.entries.length
             text: strings.t(root.tracker.busy ? "checking" : "empty")
@@ -220,6 +234,18 @@ FocusScope {
             changes: [], links: [], packages: {}, ready: [], fix: {targets: []}})
           Label { text: detail.record.title; font.bold: true }
           Caption { text: strings.t(detail.record.stage) }
+          Heading { text: strings.t("askAgent") }
+          RowLayout {
+            Repeater {
+              model: detail.record.stage === "active" ? ["reviewFix", "removal"]
+                : detail.record.stage === "resolved" ? ["recurrence"] : ["investigate", "implement"]
+              delegate: Action {
+                required property string modelData
+                text: strings.t(modelData)
+                onClicked: root.askAgent(modelData)
+              }
+            }
+          }
           Label { text: detail.record.notes; visible: !!text; font.pixelSize: Style.font.bodySmall }
           RowLayout {
             visible: detail.record.changes.length > 0
@@ -245,8 +271,14 @@ FocusScope {
             }
           }
           Caption { visible: !detail.record.fix.change; text: strings.t("noFix") }
+          Caption {
+            visible: !!detail.record.fix.appliedAt
+            text: visible ? strings.t("appliedAt").arg(new Date(detail.record.fix.appliedAt * 1000)
+              .toLocaleString(Qt.locale(Commons.I18n.formatLocale), Locale.ShortFormat)) : ""
+          }
           Repeater {
-            model: detail.record.fix.change ? ["change", "targets", "rollback", "verify"] : []
+            model: detail.record.fix.change ? ["change", "targets", "original", "rollback", "verify"]
+              .filter(key => !!detail.record.fix[key]) : []
             delegate: ColumnLayout {
               required property string modelData
               Layout.fillWidth: true
@@ -256,6 +288,16 @@ FocusScope {
                 text: parent.modelData === "targets" ? detail.record.fix.targets.join("\n") : detail.record.fix[parent.modelData]
               }
             }
+          }
+          Caption {
+            visible: !!detail.record.resolution
+            text: visible ? strings.t("resolvedAt").arg(new Date(detail.record.resolution.at * 1000)
+              .toLocaleString(Qt.locale(Commons.I18n.formatLocale), Locale.ShortFormat)) : ""
+          }
+          Label {
+            visible: !!text
+            text: detail.record.resolution?.verification || ""
+            font.pixelSize: Style.font.bodySmall
           }
           RowLayout {
             visible: detail.record.links.length > 0
