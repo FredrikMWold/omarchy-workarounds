@@ -79,6 +79,70 @@ class TrackerTests(unittest.TestCase):
     def cli(self, *args, payload=None):
         return agent.execute(agent.parser().parse_args(args), io.StringIO(json.dumps(payload)))
 
+    def test_migrates_combined_registry_without_losing_notifications_or_history(self):
+        legacy = tracker.run(self.request)["data"]
+        record = legacy["entries"][0]
+        record["history"] = [{"stage": "resolved", "fix": record["fix"]}]
+        record["changes"] = [{"subject": "org/tool#42", "state": "MERGED", "at": 42}]
+        legacy["threads"]["org/tool#42"]["subscription"] = "SUBSCRIBED"
+        legacy["daily"] = False
+        path = tracker.STATE / "registry.json"
+        path.write_text(json.dumps(legacy))
+        self.assertEqual(tracker.run({"action": "snapshot"})["data"], legacy)
+        durable = json.loads(path.read_text())
+        self.assertEqual(set(durable), {"entries", "daily"})
+        self.assertNotIn("changes", durable["entries"][0])
+        self.assertNotIn("ready", durable["entries"][0])
+        self.assertEqual(durable["entries"][0]["history"], record["history"])
+        self.assertEqual(tracker.run({"action": "load"})["data"], legacy)
+        cache = tracker.STATE / "cache.json"
+        self.assertNotIn(self.request["rollback"], cache.read_text())
+        self.assertEqual(cache.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+
+    def test_status_changes_and_acknowledgements_never_rewrite_registry(self):
+        key = tracker.run(self.request)["selected"]
+        path = tracker.STATE / "registry.json"
+        before = path.stat()
+        self.fetch.return_value["org/tool#42"]["state"] = "MERGED"
+        self.versions.return_value = {"tool": "1.0-11"}
+        self.assertEqual(self.cli("check")["changes"], 2)
+        self.assertEqual(len(self.cli("show", key)["changes"]), 2)
+        tracker.run({"action": "read", "id": key})
+        self.assertEqual(self.cli("show", key)["changes"], [])
+        self.assertEqual(self.cli("check")["changes"], 0)
+        self.assertEqual(path.stat().st_mtime_ns, before.st_mtime_ns)
+        self.assertEqual(path.stat().st_ino, before.st_ino)
+
+    def test_registry_alone_restores_fixes_and_respects_disabled_polling(self):
+        key = tracker.run(self.request)["selected"]
+        tracker.run({"action": "daily", "enabled": False})
+        self.fetch.reset_mock()
+        cache = tracker.STATE / "cache.json"
+        cache.unlink()
+        data = tracker.run({"action": "load"})["data"]
+        self.fetch.assert_not_called()
+        self.assertEqual(data["threads"], {})
+        self.assertEqual(data["entries"][0]["ready"], [])
+        self.assertEqual(data["entries"][0]["fix"]["rollback"], self.request["rollback"])
+        cache.write_text("invalid json")
+        self.cli("check")
+        self.assertEqual(self.cli("show", key)["threads"]["org/tool#42"]["state"], "OPEN")
+        self.assertFalse(tracker.run({"action": "snapshot"})["data"]["daily"])
+
+    def test_restored_records_do_not_inherit_stale_removal_signals(self):
+        self.versions.return_value = {"tool": "1.0-11"}
+        key = tracker.run(self.request)["selected"]
+        self.assertEqual(self.cli("review")[0]["signals"], ["tool>=1.0-10"])
+        path = tracker.STATE / "registry.json"
+        restored = json.loads(path.read_text())
+        restored["entries"][0]["packages"]["tool"] = "2.0"
+        path.write_text(json.dumps(restored))
+        self.assertEqual(self.cli("review")[0]["signals"], [])
+        restored["entries"][0]["stage"] = "resolved"
+        path.write_text(json.dumps(restored))
+        self.assertEqual(self.cli("show", key)["changes"], [])
+
     def test_agent_registration_review_and_verified_resolution(self):
         target = tracker.STATE / "override.conf"
         target.write_text("changed")

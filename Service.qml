@@ -58,8 +58,7 @@ Item {
       "workarounds-cleanup", root.launcher, decodeURIComponent(String(Qt.resolvedUrl(".")).replace(/^file:\/\//, ""))])
   }
 
-  FileView {
-    path: root.stateDir + "/registry.json"
+  component StateFile: FileView {
     watchChanges: true
     printErrors: false
     onFileChanged: {
@@ -67,6 +66,8 @@ Item {
       syncRegistry.restart()
     }
   }
+  StateFile { path: root.stateDir + "/registry.json" }
+  StateFile { path: root.stateDir + "/cache.json" }
 
   Timer {
     id: syncRegistry

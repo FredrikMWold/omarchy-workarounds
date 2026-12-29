@@ -64,7 +64,7 @@
   "rollbackHint": "Original values, backups and rollback steps",
   "verify": "How to verify",
   "verifyHint": "How to check the upstream fix without the workaround",
-  "privacy": "Notes stay local. Saving checks active GitHub references but does not change inbox subscriptions. Resolving stops local checks only.",
+  "privacy": "Notes and fix details are stored in registry.json. Keep secrets out of synced records. Saving checks active GitHub references but does not change inbox subscriptions. Resolving stops local checks only.",
   "checked": "Checked %1",
   "notChecked": "Not checked yet",
   "dailyOn": "Daily checks on",

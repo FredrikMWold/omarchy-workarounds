@@ -1,6 +1,7 @@
-"""Local workaround registry. Only repository names and numbers go to GitHub."""
+"""Workaround registry and machine-local status cache."""
 
 from contextlib import contextmanager
+from copy import deepcopy
 import fcntl
 import json
 import os
@@ -18,6 +19,7 @@ REPO = r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9_.-]{1,100})"
 NUMBER = r"([1-9][0-9]{0,8})"
 PACKAGE = r"([a-z0-9@_+][a-z0-9@_+.-]{0,100})(?:>=([A-Za-z0-9][A-Za-z0-9:.+_~-]{0,99}))?"
 STAGES = ("investigating", "active", "resolved")
+CACHE_FIELDS = ("threads", "versions", "failed", "lastAttempt", "lastCheck", "error")
 
 
 class Problem(Exception):
@@ -294,22 +296,74 @@ def dispatch(data, request):
     return {"data": data, "selected": selected, "changes": changes}
 
 
+def read_cache(path):
+    try:
+        cache = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+    if not isinstance(cache, dict) or not isinstance(cache.get("entries"), dict):
+        return {}
+    return cache
+
+
+def merge_state(records, cache):
+    # Pre-1.4 records include the entire cache. Trust that snapshot if a
+    # previous migration stopped after writing cache.json.
+    data = deepcopy(records)
+    if "threads" in data:
+        return data
+    data.update(threads={}, versions={}, failed=[])
+    data.update({key: deepcopy(cache[key]) for key in CACHE_FIELDS if key in cache})
+    for entry in data["entries"]:
+        status = cache.get("entries", {}).get(entry["id"], {})
+        if entry["stage"] == "resolved" or not isinstance(status, dict):
+            status = {}
+        thresholds = {f"{name}>={target}" for name, target in entry["packages"].items() if target}
+        entry["ready"] = [value for value in status.get("ready", []) if value in thresholds]
+        entry["changes"] = deepcopy(status.get("changes", []))
+    return data
+
+
+def split_state(data):
+    records = {"daily": data["daily"], "entries": []}
+    cache = {key: data[key] for key in CACHE_FIELDS if key in data}
+    cache["entries"] = {}
+    for entry in data["entries"]:
+        record = entry.copy()
+        cache["entries"][entry["id"]] = {key: record.pop(key, []) for key in ("ready", "changes")}
+        records["entries"].append(record)
+    return records, cache
+
+
+def write_json(path, data):
+    with tempfile.NamedTemporaryFile(dir=STATE, mode="w", delete=False) as output:
+        temp = Path(output.name)
+        try:
+            json.dump(data, output, indent=2)
+            output.write("\n")
+            output.flush()
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+
+
 @contextmanager
 def registry():
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True)
     path = STATE / "registry.json"
+    cache_path = STATE / "cache.json"
     with (STATE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        data = {"entries": [], "threads": {}, "versions": {}, "daily": True, "failed": []}
-        if path.exists():
-            data = json.loads(path.read_text())
-        before = json.dumps(data)
+        records = json.loads(path.read_text()) if path.exists() else {"entries": [], "daily": True}
+        cache = read_cache(cache_path)
+        data = merge_state(records, cache)
         yield data
-        if json.dumps(data) != before:
-            temp = STATE / "registry.tmp"
-            temp.write_text(json.dumps(data, indent=2) + "\n")
-            temp.replace(path)
+        updated, runtime = split_state(data)
+        if runtime != cache:
+            write_json(cache_path, runtime)
+        if updated != records:
+            write_json(path, updated)
 
 
 def run(request):
