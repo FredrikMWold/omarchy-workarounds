@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 1,
+  "id": "fredrik.workarounds",
+  "name": "Workarounds",
+  "version": "1.0.0",
+  "author": "Fredrik",
+  "description": "Track local workarounds, GitHub issues, pull requests and fixed package versions",
+  "kinds": ["bar-widget"],
+  "entryPoints": { "barWidget": "BarWidget.qml" },
+  "barWidget": {
+    "displayName": "Workarounds",
+    "category": "System",
+    "defaultSection": "centerEnd",
+    "allowMultiple": false
+  }
+}
