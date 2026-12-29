@@ -23,11 +23,13 @@ JSON object on stdin via a quoted heredoc. Keep secrets out of records.
 
 - Reuse a matching open record. `add` starts an investigation; `update ID`
   patches selected fields. Merge existing links and packages before writing
-  either collection. Record evidence and uncertainties separately. For a
-  recurrence, link a new investigation to the resolved ID in its notes.
+  either collection. Open `notes` with the current conclusion in one or two
+  plain sentences; the panel shows only the first three lines. Put evidence and
+  uncertainties below it, and replace outdated findings. For a recurrence, link
+  a new investigation to the resolved ID in its notes.
 - `check` refreshes issue status and installed packages. Keep fixed versions
   empty until a release containing the fix is identified. A link is not consent
-  to subscribe; subscriptions are managed in the panel.
+  to follow the thread; following and deleting are done in the panel.
 - When asked to implement, apply the smallest reversible fix and verify its
   intended effect. Register the actual changes with `fix ID` including exact
   file paths, services or commits, original values or backup locations, selective

@@ -2,11 +2,14 @@
 
 from contextlib import contextmanager
 from copy import deepcopy
+from datetime import datetime
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -35,6 +38,30 @@ def reference(value):
     return f"{match[1]}/{match[2]}#{match[3]}".lower()
 
 
+def find(data, request):
+    entry = next((e for e in data["entries"] if e["id"] == request.get("id")), None)
+    if not entry:
+        raise Problem("missing")
+    if "expected" in request:
+        expected = request["expected"]
+        if not isinstance(expected, dict) or any(
+            entry.get(field) != expected.get(field)
+            for field in ("title", "notes", "links", "packages", "stage", "fix")
+        ):
+            raise Problem("stale")
+    return entry
+
+
+def move(data, entry, stage, **fix):
+    """Change stage through edit() so history and validation stay in one place."""
+    return edit(data, {
+        "id": entry["id"], "stage": stage, "title": entry["title"], "notes": entry["notes"],
+        "links": "\n".join(entry["links"]),
+        "packages": " ".join(k + (">=" + v if v else "") for k, v in entry["packages"].items()),
+        **fix,
+    })
+
+
 def edit(data, request):
     title, notes = request["title"].strip(), request["notes"].strip()
     if not 1 <= len(title) <= 120 or len(notes) > 4000 or request["stage"] not in STAGES:
@@ -52,17 +79,7 @@ def edit(data, request):
         if not match or match[1] in packages:
             raise Problem("badPackage")
         packages[match[1]] = match[2] or ""
-    key = request.get("id")
-    entry = next((e for e in data["entries"] if e["id"] == key), None)
-    if key and not entry:
-        raise Problem("missing")
-    if entry and "expected" in request:
-        expected = request["expected"]
-        if not isinstance(expected, dict) or any(
-            entry.get(field) != expected.get(field)
-            for field in ("title", "notes", "links", "packages", "stage", "fix")
-        ):
-            raise Problem("stale")
+    entry = find(data, request) if request.get("id") else None
     if not entry:
         entry = {"id": uuid.uuid4().hex, "changes": []}
         data["entries"].insert(0, entry)
@@ -155,8 +172,8 @@ def fetch(refs):
         owner, repo, number = re.fullmatch(REPO + "#" + NUMBER, reference(ref)).groups()
         fields.append(f'r{i}:repository(owner:"{owner}",name:"{repo}"){{'
                       f'item:issueOrPullRequest(number:{number}){{__typename '
-                      '...on Issue{id state viewerSubscription} '
-                      '...on PullRequest{id state viewerSubscription}}}')
+                      '...on Issue{id state title updatedAt viewerSubscription} '
+                      '...on PullRequest{id state title updatedAt viewerSubscription}}}')
     response = graphql("query{" + " ".join(fields) + "}")
     found = {}
     for i, ref in enumerate(refs):
@@ -167,8 +184,22 @@ def fetch(refs):
                 or not re.fullmatch(r"[A-Za-z0-9_=-]{1,160}", item.get("id", ""))):
             continue
         found[ref] = {"id": item["id"], "kind": item["__typename"], "state": item["state"],
-                      "subscription": item["viewerSubscription"]}
+                      "subscription": item["viewerSubscription"], "title": plain(item.get("title")),
+                      "updatedAt": timestamp(item.get("updatedAt"))}
     return found
+
+
+def plain(text):
+    # Drops control and bidi override characters from titles written by strangers.
+    text = " ".join(text.split()) if isinstance(text, str) else ""
+    return "".join(c for c in text if c.isprintable())[:256]
+
+
+def timestamp(value):
+    try:
+        return int(datetime.fromisoformat(value).timestamp())
+    except (TypeError, ValueError):
+        return 0
 
 
 def subscribe(data, request):
@@ -213,6 +244,47 @@ def reached(version, target):
     if not target or not version:
         return False
     return int(subprocess.check_output(["vercmp", version, target], timeout=3)) >= 0
+
+
+def checksum(name):
+    path = Path(name).expanduser()
+    if not path.is_absolute():
+        raise Problem("Only absolute file targets can be hashed")
+    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as file:
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024:
+            raise Problem("Hash only regular files up to 16 MiB")
+        return hashlib.file_digest(file, "sha256").hexdigest()
+
+
+def drift(fix):
+    result = {}
+    for path, expected in fix.get("checksums", {}).items():
+        try:
+            result[path] = "unchanged" if checksum(path) == expected else "modified"
+        except FileNotFoundError:
+            result[path] = "missing"
+        except (OSError, Problem):
+            result[path] = "unavailable"
+    return result
+
+
+def status(data, entry):
+    """The one thing worth knowing about a record. A lead, not proof that a fix can go."""
+    if entry["stage"] == "resolved":
+        return ""
+    if entry["stage"] == "active" and {"modified", "missing"} & set(drift(entry["fix"]).values()):
+        return "modified"
+    targets = [name for name, target in entry["packages"].items() if target]
+    if targets and len(entry["ready"]) == len(targets):
+        return "ready"
+    states = {data["threads"][ref]["state"] for ref in entry["links"]
+              if ref in data["threads"] and ref not in data["failed"]}
+    if "MERGED" in states:
+        return "merged"
+    if states == {"CLOSED"}:
+        return "closed"
+    return "waiting" if entry["links"] or targets else ""
 
 
 def refresh(data):
@@ -268,8 +340,30 @@ def dispatch(data, request):
     selected = None
     changes = 0
     if action == "save":
+        if request["stage"] == "resolved" and (
+                not request.get("id") or find(data, request)["stage"] != "resolved"):
+            raise Problem("unverified")
         selected = edit(data, request)
         changes = refresh(data)
+    elif action == "resolve":
+        entry = find(data, request)
+        verification = request["verification"].strip()
+        if entry["stage"] == "resolved":
+            raise Problem("stale")
+        if not 1 <= len(verification) <= 4000 or (
+                entry["stage"] == "active" and request.get("removed") is not True):
+            raise Problem("unverified")
+        selected = move(data, entry, "resolved", **{**entry["fix"], "targets": "\n".join(entry["fix"]["targets"])})
+        entry["resolution"]["verification"] = verification
+    elif action == "reopen":
+        selected = move(data, find(data, request), "investigating")
+        changes = refresh(data)
+    elif action == "delete":
+        entry = find(data, request)
+        # An active fix is the only record of how to undo a change on this machine.
+        if entry["stage"] == "active":
+            raise Problem("deleteActive")
+        data["entries"].remove(entry)
     elif action == "subscribe":
         subscribe(data, request)
     elif action == "daily":
@@ -368,7 +462,8 @@ def registry():
 
 def run(request):
     with registry() as data:
-        return dispatch(data, request)
+        result = dispatch(data, request)
+    return {**result, "status": {e["id"]: status(data, e) for e in data["entries"]}}
 
 
 if __name__ == "__main__":

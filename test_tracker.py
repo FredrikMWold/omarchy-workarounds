@@ -1,5 +1,6 @@
 import io
 import json
+import re
 from pathlib import Path
 import tempfile
 import unittest
@@ -209,9 +210,55 @@ class TrackerTests(unittest.TestCase):
                      self.request["verify"], "1.0-10"):
             self.assertIn(part, handoff)
         self.fetch.reset_mock()
-        resolved = tracker.run({**self.request, "id": entry["id"], "stage": "resolved"})
+        resolved = tracker.run({"action": "resolve", "id": entry["id"], "verification": "woke twice", "removed": True})
         self.assertEqual(resolved["data"]["entries"][0]["fix"], entry["fix"])
         self.fetch.assert_not_called()
+
+    def test_resolving_needs_evidence_and_confirmed_removal(self):
+        key = tracker.run(self.request)["selected"]
+        resolve = {"action": "resolve", "id": key, "verification": "woke twice", "removed": True}
+        for bad in ({**self.request, "id": key, "stage": "resolved"}, {**self.request, "stage": "resolved"},
+                    {**resolve, "verification": " "}, {**resolve, "removed": False}):
+            with self.assertRaisesRegex(tracker.Problem, "unverified"):
+                tracker.run(bad)
+        entry = tracker.run(resolve)["data"]["entries"][0]
+        self.assertEqual(entry["resolution"]["verification"], "woke twice")
+        reopened = tracker.run({"action": "reopen", "id": key})["data"]["entries"][0]
+        self.assertEqual(reopened["stage"], "investigating")
+        self.assertEqual(reopened["history"][0]["fix"], entry["fix"])
+        self.assertEqual(reopened["history"][0]["resolution"], entry["resolution"])
+
+    def test_delete_refuses_active_fixes_and_stale_views(self):
+        entry = tracker.run(self.request)["data"]["entries"][0]
+        delete = {"action": "delete", "id": entry["id"]}
+        with self.assertRaisesRegex(tracker.Problem, "deleteActive"):
+            tracker.run(delete)
+        tracker.run({"action": "resolve", "id": entry["id"], "verification": "ok", "removed": True})
+        with self.assertRaisesRegex(tracker.Problem, "stale"):
+            tracker.run({**delete, "expected": entry})
+        self.assertEqual(tracker.run(delete)["data"]["entries"], [])
+
+    def test_status_reports_the_most_useful_fact_without_storing_it(self):
+        target = tracker.STATE / "override.conf"
+        target.write_text("changed")
+        entry = tracker.run(self.request)
+        key = entry["selected"]
+        self.assertEqual(entry["status"], {key: "waiting"})
+        self.fetch.return_value["org/tool#42"]["state"] = "MERGED"
+        self.assertEqual(tracker.run({"action": "check"})["status"][key], "merged")
+        self.versions.return_value = {"tool": "1.0-11"}
+        self.assertEqual(tracker.run({"action": "check"})["status"][key], "ready")
+        self.cli("fix", key, "--hash", str(target), payload={
+            "change": "new", "targets": [str(target)], "rollback": "undo", "verify": "test"})
+        target.write_text("edited")
+        self.assertEqual(tracker.run({"action": "snapshot"})["status"][key], "modified")
+        self.assertNotIn("status", json.loads((tracker.STATE / "registry.json").read_text())["entries"][0])
+
+    def test_thread_titles_are_cleaned_and_bounded(self):
+        self.assertEqual(tracker.plain("Wake\n\u202efails \x1b[31m"), "Wake fails [31m")
+        self.assertEqual(len(tracker.plain("a" * 999)), 256)
+        self.assertEqual(tracker.plain(None), "")
+        self.assertEqual(tracker.timestamp("nope"), 0)
 
     def test_merge_and_fixed_version_are_independent_and_not_repeated(self):
         self.assertEqual(tracker.run(self.request)["changes"], 0)
@@ -267,11 +314,16 @@ class TrackerTests(unittest.TestCase):
         base = Path(__file__).parent
         panel = (base / "Registry.qml").read_text()
         self.assertIn("textFormat: Text.PlainText", panel)
-        self.assertNotIn("tooltipText:", panel)
+        # Tooltips may render markup, so they only ever come from the catalog.
+        tooltips = re.findall(r"tooltipText: *(.*)", panel)
+        self.assertTrue(tooltips)
+        for value in tooltips:
+            self.assertTrue(value.startswith("strings.t(") and ".arg(" not in value, value)
         catalog = json.loads((base / "i18n/en.json").read_text())
-        for name in ("notification", "updates", "title"):
-            self.assertNotIn("<", catalog[name])
-            self.assertNotIn("%", catalog[name])
+        for text in catalog.values():
+            self.assertNotIn("<", json.dumps(text))
+        used = set(re.findall(r'strings\.tn?\("([^"]+)"[,)]', panel + (base / "Service.qml").read_text()))
+        self.assertEqual(used - catalog.keys(), set())
         for invalid in ("https://other.org/org/tool/issues/42", "<img>", "org/tool#42;echo"):
             with self.assertRaises(tracker.Problem):
                 tracker.run({**self.request, "links": invalid})

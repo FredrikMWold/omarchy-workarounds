@@ -1,38 +1,11 @@
 """JSON interface for the Workarounds registry."""
 
 import argparse
-import hashlib
 import json
-import os
-from pathlib import Path
-import stat
 import subprocess
 import sys
 
 import tracker
-
-
-def checksum(name):
-    path = Path(name).expanduser()
-    if not path.is_absolute():
-        raise tracker.Problem("Only absolute file targets can be hashed")
-    with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as file:
-        info = os.fstat(file.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024:
-            raise tracker.Problem("Hash only regular files up to 16 MiB")
-        return hashlib.file_digest(file, "sha256").hexdigest()
-
-
-def drift(fix):
-    result = {}
-    for path, expected in fix.get("checksums", {}).items():
-        try:
-            result[path] = "unchanged" if checksum(path) == expected else "modified"
-        except FileNotFoundError:
-            result[path] = "missing"
-        except (OSError, tracker.Problem):
-            result[path] = "unavailable"
-    return result
 
 
 def details(data, entry):
@@ -53,7 +26,7 @@ def review(data):
         item = details(data, entry)
         signals = [ref for ref, thread in item["threads"].items()
                    if ref not in item["failed"] and thread and thread["state"] in ("MERGED", "CLOSED")]
-        yield {**item, "signals": signals + entry.get("ready", []), "drift": drift(entry["fix"])}
+        yield {**item, "signals": signals + entry.get("ready", []), "drift": tracker.drift(entry["fix"])}
 
 
 def strings(values):
@@ -114,7 +87,7 @@ def save(data, entry, args, fields):
         if "original" in fields:
             record["fix"]["original"] = fields["original"]
         if args.hash:
-            record["fix"].setdefault("checksums", {}).update({path: checksum(path) for path in args.hash})
+            record["fix"].setdefault("checksums", {}).update({path: tracker.checksum(path) for path in args.hash})
     elif command == "resolve":
         record["resolution"]["verification"] = fields["verification"]
     return details(data, record)

@@ -11,22 +11,47 @@ Item {
   property string feedback: ""
   readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state")
                                     + "/omarchy/workarounds"
-  readonly property bool busy: worker.running
+  property var status: ({})
+  property var queue: []
+  // Rereading local files is instant and frequent, so it never shows as work.
+  readonly property bool busy: (worker.running && worker.action !== "snapshot") || queue.some(r => r.action !== "snapshot")
   readonly property bool tracking: snapshot.entries.some(e => e.stage !== "resolved")
   readonly property string launcher: (Quickshell.env("XDG_DATA_HOME") || Quickshell.env("HOME") + "/.local/share")
                                      + "/applications/fredrik.workarounds.desktop"
   signal saved(string key)
 
   function run(request) {
-    if (busy) return
     if (request.action !== "snapshot") {
       error = ""
       feedback = ""
     }
+    if (worker.running) {
+      if (!queue.some(r => JSON.stringify(r) === JSON.stringify(request))) queue = queue.concat([request])
+      return
+    }
+    worker.action = request.action
     worker.payload = JSON.stringify(request)
     worker.result = ""
     worker.stdinEnabled = true
     worker.running = true
+  }
+
+  function next() {
+    if (worker.running || !queue.length) return
+    const request = queue[0]
+    queue = queue.slice(1)
+    run(request)
+  }
+  function notify() {
+    const updated = snapshot.entries.filter(e => e.changes.some(c => c.at === snapshot.lastAttempt))
+    if (!updated.length) return
+    const one = updated.length === 1 ? updated[0] : null
+    Quickshell.execDetached(["omarchy-notification-send", "--app-name", strings.t("title"),
+      // A leading dash would be read as one of the command's options.
+      one && one.title.replace(/^[-\s]+/, "") || strings.t("title"),
+      one ? strings.t("status." + (status[one.id] || "updated"))
+        : strings.tn("notification", updated.length).arg(Commons.I18n.formatNumber(updated.length)),
+      "--exec", "omarchy-shell", "shell", "summon", "fredrik.workarounds", JSON.stringify(one ? {id: one.id} : {})])
   }
 
   Component.onCompleted: {
@@ -72,10 +97,7 @@ Item {
   Timer {
     id: syncRegistry
     interval: 150
-    onTriggered: {
-      if (root.busy) restart()
-      else root.run({action: "snapshot"})
-    }
+    onTriggered: root.run({action: "snapshot"})
   }
 
   Timer {
@@ -87,6 +109,7 @@ Item {
 
   Process {
     id: worker
+    property string action
     property string payload
     property string result
     command: ["/usr/bin/python3", "-B", decodeURIComponent(String(Qt.resolvedUrl("tracker.py")).replace(/^file:\/\//, ""))]
@@ -102,15 +125,16 @@ Item {
           root.error = reply.error
           return
         }
-        root.snapshot = reply.data
+        // Replacing equal data would rebuild the open panel for nothing.
+        if (JSON.stringify(reply.status) !== JSON.stringify(root.status)) root.status = reply.status
+        if (JSON.stringify(reply.data) !== JSON.stringify(root.snapshot)) root.snapshot = reply.data
         if (reply.selected) root.saved(reply.selected)
-        if (JSON.parse(payload).action === "copy") root.feedback = "copied"
-        if (reply.changes > 0) {
-          Quickshell.execDetached(["omarchy-notification-send", strings.t("title"),
-            strings.t("notification"), "--exec", "omarchy-shell", "shell", "summon", "fredrik.workarounds", "{}"])
-        }
+        if (action === "copy") root.feedback = "copied"
+        if (reply.changes > 0) root.notify()
       } catch (err) {
         root.error = "localError"
+      } finally {
+        Qt.callLater(root.next)
       }
     }
   }

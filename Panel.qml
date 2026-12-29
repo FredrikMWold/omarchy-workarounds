@@ -12,9 +12,12 @@ Item {
   property bool opened: false
 
   function open(payloadJson) {
+    let id = ""
+    try { id = String(JSON.parse(payloadJson || "{}").id || "") } catch (e) {}
     opened = true
+    if (service) service.run({action: "snapshot"})
     Qt.callLater(function() {
-      if (root.opened && registry.item) registry.item.forceActiveFocus()
+      if (root.opened && registry.item) registry.item.show(id)
     })
   }
   function close() { opened = false }
@@ -32,7 +35,7 @@ Item {
       color: Qt.rgba(0, 0, 0, 0.4)
       MouseArea {
         anchors.fill: parent
-        onClicked: root.dismiss()
+        onClicked: registry.item ? registry.item.leave() : root.dismiss()
       }
     }
 

@@ -1,6 +1,6 @@
 function prompt(action, id) {
   const tasks = {
-    investigate: "Investigate the reported problem and recommend next steps. Do not apply a workaround.",
+    investigate: "Build on the recorded findings, investigate further, save what you learn to the record and recommend next steps. Do not apply a workaround.",
     implement: "Implement a reversible local workaround, verify it and register the exact changes and rollback steps.",
     reviewFix: "Review the active local fix for correctness and drift. Report findings only.",
     removal: "Assess whether the upstream fix is installed and active. Propose a safe rollback; do not remove anything.",
