@@ -1,0 +1,60 @@
+import QtQuick
+import Quickshell.Wayland
+import qs.Commons
+import qs.Commons as Commons
+import qs.Ui
+import "."
+
+Item {
+  id: root
+  property var shell: null
+  property bool opened: false
+
+  function open(payloadJson) {
+    opened = true
+    Qt.callLater(function() {
+      if (root.opened) registry.forceActiveFocus()
+    })
+  }
+  function close() { opened = false }
+  function dismiss() {
+    if (shell) shell.hide("fredrik.workarounds")
+    else close()
+  }
+
+  OverlayWindow {
+    shown: root.opened
+    WlrLayershell.namespace: "omarchy-workarounds"
+
+    Rectangle {
+      anchors.fill: parent
+      color: Qt.rgba(0, 0, 0, 0.4)
+      MouseArea {
+        anchors.fill: parent
+        onClicked: root.dismiss()
+      }
+    }
+
+    BorderSurface {
+      anchors.centerIn: parent
+      width: Math.max(1, Math.min(Style.space(580), parent.width - 2 * Style.gapsOut))
+      height: Math.max(1, Math.min(parent.height - 2 * Style.gapsOut, Style.space(820),
+        registry.implicitHeight + contentTopInset + contentBottomInset))
+      padding: Style.spacing.popupPadding
+      color: Commons.Color.popups.background
+      borderSpec: Border.surfaceSpec("popups", "border", Commons.Color.popups.border, Math.max(1, Style.space(2)))
+      radius: Style.cornerRadius
+
+      MouseArea { anchors.fill: parent }
+      Registry {
+        id: registry
+        anchors.fill: parent
+        anchors.leftMargin: parent.contentLeftInset
+        anchors.rightMargin: parent.contentRightInset
+        anchors.topMargin: parent.contentTopInset
+        anchors.bottomMargin: parent.contentBottomInset
+        onDismiss: root.dismiss()
+      }
+    }
+  }
+}

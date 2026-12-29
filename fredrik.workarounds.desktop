@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Workarounds
+Comment=Track local fixes, GitHub issues and pull requests
+Exec=omarchy-shell shell summon fredrik.workarounds "{}"
+Icon=applications-utilities
+Terminal=false
+Categories=Utility;
+Keywords=Omarchy;GitHub;Fixes;Issues;Patches;

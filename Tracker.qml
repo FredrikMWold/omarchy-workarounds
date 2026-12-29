@@ -12,7 +12,6 @@ Item {
   property string error: ""
   property string feedback: ""
   readonly property bool busy: worker.running
-  readonly property bool unread: snapshot.entries.some(e => e.changes.length > 0)
   readonly property bool tracking: snapshot.entries.some(e => e.stage !== "resolved")
   signal saved(string key)
 
@@ -56,7 +55,7 @@ Item {
         if (JSON.parse(payload).action === "copy") root.feedback = "copied"
         if (reply.changes > 0) {
           Quickshell.execDetached(["omarchy-notification-send", strings.t("title"),
-            strings.t("notification"), "--exec", "omarchy-shell", "fredrik.workarounds", "open"])
+            strings.t("notification"), "--exec", "omarchy-shell", "shell", "summon", "fredrik.workarounds", "{}"])
         }
       } catch (err) {
         root.error = "localError"

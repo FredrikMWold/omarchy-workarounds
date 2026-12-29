@@ -79,8 +79,6 @@ class TrackerTests(unittest.TestCase):
         panel = (base / "Registry.qml").read_text()
         self.assertIn("textFormat: Text.PlainText", panel)
         self.assertNotIn("tooltipText:", panel)
-        widget = (base / "BarWidget.qml").read_text()
-        self.assertIn('tooltipText: strings.t(Tracker.unread ? "updates" : "title")', widget)
         catalog = json.loads((base / "i18n/en.json").read_text())
         for name in ("notification", "updates", "title"):
             self.assertNotIn("<", catalog[name])
