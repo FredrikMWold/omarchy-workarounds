@@ -147,21 +147,11 @@ FocusScope {
         onClicked: root.editing ? root.save() : root.edit()
       }
     }
-    RowLayout {
+    Label {
       visible: !!root.problem || !!Tracker.feedback
-      Label {
-        text: root.problem || Tracker.feedback ? strings.t(root.problem || Tracker.feedback) : ""
-        color: root.problem ? Commons.Color.urgent : Commons.Color.accent
-        font.pixelSize: Style.font.bodySmall
-      }
-      Action {
-        visible: root.problem === "permission"
-        text: strings.t("authorize")
-        onClicked: {
-          Quickshell.execDetached(["omarchy-launch-tui", "gh", "auth", "refresh", "-h", "github.com", "-s", "notifications"])
-          root.dismiss()
-        }
-      }
+      text: root.problem || Tracker.feedback ? strings.t(root.problem || Tracker.feedback) : ""
+      color: root.problem ? Commons.Color.urgent : Commons.Color.accent
+      font.pixelSize: Style.font.bodySmall
     }
     PanelSeparator { Layout.fillWidth: true }
     Controls.ScrollView {
@@ -270,6 +260,14 @@ FocusScope {
           RowLayout {
             visible: detail.record.links.length > 0
             Heading { text: strings.t("upstream") }
+            Action {
+              text: strings.t("authorize")
+              bordered: root.problem === "permission"
+              onClicked: {
+                Quickshell.execDetached(["omarchy-launch-tui", "gh", "auth", "refresh", "-h", "github.com", "-s", "notifications"])
+                root.dismiss()
+              }
+            }
             Action {
               visible: detail.record.links.some(ref => Tracker.snapshot.threads[ref]?.subscription !== "SUBSCRIBED")
               text: strings.t("subscribeAll")

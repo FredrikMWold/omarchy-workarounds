@@ -64,7 +64,7 @@
   "incompleteFix": "Complete all four local fix fields, or clear them and select Investigating.",
   "limit": "Limit: 100 problems, 20 links and 20 packages per problem.",
   "missing": "Record or thread missing. Refresh and retry.",
-  "permission": "GitHub needs notifications permission. Authorize in the terminal, then retry Subscribe.",
+  "permission": "Under GitHub, click Authorize to grant notifications permission, then retry your subscription.",
   "authorize": "Authorize",
   "subscriptionError": "Could not confirm all GitHub subscriptions. Check now before retrying.",
   "missingThread": "Some GitHub threads are unavailable. Check links and access.",
