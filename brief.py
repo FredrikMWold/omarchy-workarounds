@@ -4,6 +4,7 @@ import json
 import subprocess
 import sys
 import tempfile
+import time
 
 import tracker
 
@@ -43,7 +44,9 @@ def summarize(context):
 def run(key, automatic=False):
     with tracker.registry() as data:
         entry = tracker.find(data, {"id": key})
-        if automatic and (not entry.get("autoBrief") or not data["daily"] or entry["stage"] == "resolved"):
+        until = entry.get("snooze", 0)
+        if automatic and (not entry.get("autoBrief") or not data["daily"] or entry["stage"] == "resolved"
+                          or until == -1 or until > time.time()):
             return
         context = public_context(data, entry)
         if data.get("activity", {}).get(key, {}).get("state") == "running":

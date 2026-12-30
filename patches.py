@@ -34,9 +34,15 @@ def present(content, patch):
         key = fingerprint([line])
         if key in starts:
             starts[key].append(index)
+    matched_until = {}
     for block in patch["blocks"]:
         size = block["lines"]
-        if not any(fingerprint(lines[i:i + size]) == block["digest"] for i in starts[block["first"]]):
+        digest = block["digest"]
+        for i in starts[block["first"]]:
+            if i >= matched_until.get(digest, 0) and fingerprint(lines[i:i + size]) == digest:
+                matched_until[digest] = i + size
+                break
+        else:
             return False
     return bool(patch["blocks"])
 

@@ -26,12 +26,13 @@ NUMBER = r"([1-9][0-9]{0,8})"
 PACKAGE = r"([a-z0-9@_+][a-z0-9@_+.-]{0,100})(?:>=([A-Za-z0-9][A-Za-z0-9:.+_~-]{0,99}))?"
 STAGES = ("investigating", "active", "resolved")
 CACHE_FIELDS = ("threads", "versions", "failed", "lastAttempt", "lastCheck", "error",
-                "available", "running", "declarations", "packageStamp", "drafts", "deleted",
+                "available", "running", "declarations", "providerStates", "packageStamp", "drafts", "deleted",
                 "weekly", "lastDigest", "activity")
 LOCAL_FIELDS = ("lastDrift", "snooze", "timeline", "environment", "pinned", "autoBrief", "offered",
                 "search", "discovery", "dismissed")
 INVESTIGATION_FIELDS = ("notes", "links", "packages", "roles", "research")
-SHARED_FIELDS = ("id", "title", *INVESTIGATION_FIELDS)
+SHARED_FIELDS = ("id", "title", *INVESTIGATION_FIELDS, "sharedFix")
+PORTABLE_RESOURCE = "pkgbuild:" + REPO
 EMPTY_FIX = {"change": "", "targets": [], "rollback": "", "verify": ""}
 
 
@@ -57,7 +58,7 @@ def find(data, request):
         if not isinstance(expected, dict) or any(
             entry.get(field) != expected.get(field)
             for field in ("scope", "title", "notes", "links", "packages", "stage", "fix", "trial", "persistence",
-                          "roles", "research", "search")
+                          "roles", "research", "search", "sharedFix")
         ):
             raise Problem("stale")
     return entry
@@ -137,21 +138,23 @@ def edit(data, request):
         packages[match[1]] = match[2] or ""
     entry = find(data, request) if request.get("id") else None
     if not entry:
+        if len(data["entries"]) >= 100:
+            raise Problem("limit")
         if not request.get("allowDuplicate") and any(
                 e["stage"] != "resolved" and (e["title"].casefold() == title.casefold()
                                                or set(refs).intersection(e["links"])) for e in data["entries"]):
             raise Problem("duplicate")
         entry = {"id": uuid.uuid4().hex, "changes": []}
         data["entries"].insert(0, entry)
-    if len(data["entries"]) > 100 or len(refs) > 20 or len(packages) > 20:
+    if len(refs) > 20 or len(packages) > 20:
         raise Problem("limit")
     stage = request["stage"]
     scope = request.get("scope", entry.get("scope", "local"))
     if scope not in ("local", "shared"):
         raise Problem("badEntry")
     previous = entry.get("fix", {})
-    if entry.get("trial") and stage != "resolved" and (
-            any(previous.get(k) != v for k, v in fix.items()) or request.get("replaceFix")):
+    replacing = request.get("replaceFix") or any(previous.get(k) != v for k, v in fix.items())
+    if entry.get("trial") and stage != "resolved" and replacing:
         raise Problem("trialLocked")
     if entry.get("notes") and notes != entry["notes"]:
         entry["findings"] = ([{"at": int(time.time()), "notes": entry["notes"]}]
@@ -193,17 +196,21 @@ def edit(data, request):
     entry.update(title=title, notes=notes, stage=stage, links=refs, packages=packages, fix=fix, scope=scope)
     if request.get("summary"):
         research(entry, {"summary": request["summary"], "outcome": "matched" if refs else "none"})
-    if (activating or request.get("replaceFix")) and entry.get("research", {}).get("outcome") not in ("matched", "none"):
+    if stage == "active" and (activating or replacing) and entry.get("research", {}).get("outcome") not in ("matched", "none"):
         raise Problem("researchRequired")
     if stage == "resolved":
         entry["changes"] = []
         data.get("activity", {}).pop(entry["id"], None)
         data.get("drafts", {}).pop(entry["id"], None)
-        entry.pop("trial", None)
+        if "trial" in entry:
+            entry["resolution"]["trial"] = entry.pop("trial")
         entry.pop("lastDrift", None)
         entry.pop("snooze", None)
     if stage != "resolved" and "persistence" in request:
         entry["persistence"] = evidence.persistence(request["persistence"])
+    if scope == "shared" and stage == "active" and ("sharedFix" not in entry or "persistence" in request):
+        entry["sharedFix"] = portable_resources([p["resource"] for p in entry.get("persistence", [])
+                                                if re.fullmatch(PORTABLE_RESOURCE, p["resource"])])
     links = {r for e in data["entries"] for r in e["links"]}
     data["threads"] = {r: t for r, t in data["threads"].items() if r in links}
     data["failed"] = [r for r in data["failed"] if r in links]
@@ -229,8 +236,8 @@ def handoff(data, entry):
         lines.append(f"{role}: https://github.com/{repo}/{kind}/{number} ({thread.get('state', 'unknown')})")
     for name, target in entry["packages"].items():
         lines.append(f"{name}: installed {data['versions'].get(name, 'unknown')}, fixed in {target or 'unknown'}")
-    for item in entry.get("persistence", []):
-        lines.append(f"Mise: {item['resource']}")
+    for item in managed(data, entry):
+        lines.append(f"Mise: {item['resource']} ({item['state']})")
     if entry.get("trial"):
         lines.append("Verification pending: " + entry["trial"]["note"])
     if fix["change"]:
@@ -426,15 +433,40 @@ def conflicts(data, entry):
             and other["stage"] == "active" and mine.intersection(targets(other))]
 
 
+def shared_resources(entry):
+    return entry.get("sharedFix", []) if entry["scope"] == "shared" else []
+
+
 def managed(data, entry):
     resources = []
-    for item in entry.get("persistence", []):
+    items = list(entry.get("persistence", []))
+    local_keys = {item["resource"] for item in items}
+    for key in shared_resources(entry):
+        if key not in local_keys and data.get("declarations", {}).get(key) != "absent":
+            items.append({"resource": key})
+    for item in items:
         key = item["resource"]
         state = data.get("declarations", {}).get(key, "unknown")
-        if state == "declared" and item.get("package") and item["package"] not in data["versions"]:
+        if state == "declared" and key in shared_resources(entry):
+            state = data.get("providerStates", {}).get(key, "unknown")
+        if state in ("declared", "installed") and item.get("package") and item["package"] not in data["versions"]:
             state = "notInstalled"
         resources.append({**item, "state": state})
     return resources
+
+
+def deployment(data, entry):
+    if entry["scope"] != "shared" or "sharedFix" not in entry or entry["stage"] == "resolved" or entry.get("trial"):
+        return ""
+    keys = shared_resources(entry)
+    if not keys:
+        return "known"
+    states = {item["state"] for item in managed(data, entry) if item["resource"] in keys}
+    if states.intersection(("missing", "outdated")):
+        return "bootstrap"
+    if not states:
+        return "notApplicable"
+    return "installed" if states == {"installed"} else "unknown"
 
 
 def runtime_differs(data, name):
@@ -453,6 +485,8 @@ def status(data, entry, files):
         return ""
     if entry.get("trial"):
         return "trial"
+    if deployment(data, entry) == "bootstrap":
+        return "bootstrap"
     if {"modified", "missing"} & set(files.values()):
         return "modified"
     if "unavailable" in files.values():
@@ -484,7 +518,7 @@ def status(data, entry, files):
 
 def watch_set(data):
     return [(e["id"], e["links"], e["packages"], e["fix"], e.get("persistence"), e.get("trial"),
-             e.get("roles"), e.get("search"))
+             e.get("roles"), e.get("search"), shared_resources(e))
             for e in data["entries"] if e["stage"] != "resolved"]
 
 
@@ -526,12 +560,16 @@ def collect(data, local=False):
     candidates = {ref for e in active for ref in upstream(e)}
     names = {name for e in active for name in e["packages"]}
     resources = [item for e in active for item in e.get("persistence", [])]
+    shared = {key for e in active for key in shared_resources(e) if not e.get("trial")}
+    resources.extend({"resource": key} for key in shared)
     names.update(item["package"] for item in resources if item.get("package"))
     if any(not re.fullmatch(PACKAGE, name) for name in names):
         raise Problem("badPackage")
     versions = installed_versions(names)
     available, running = evidence.packages(names)
     declarations = evidence.declarations(resources)
+    declared = {key for key in shared if declarations.get(key) == "declared"}
+    providers = evidence.package_states(declared)
     targets = {(n, t) for e in active for n, t in e["packages"].items() if t}
     ready = {f"{name}>={target}" for name, target in targets if reached(versions.get(name), target)}
     offered = {f"{name}>={target}" for name, target in targets
@@ -577,7 +615,7 @@ def collect(data, local=False):
         error = error or "searchError"
     return dict(versions=versions, thresholds=ready, files=files, found=found, searches=searches,
                 failed=sorted(set(refs) - found.keys()), error=error, local=local,
-                available=available, running=running, declarations=declarations, offered=offered)
+                available=available, running=running, declarations=declarations, providerStates=providers, offered=offered)
 
 
 def apply_check(data, result):
@@ -649,7 +687,7 @@ def apply_check(data, result):
         else:
             entry.pop("lastDrift", None)
     data["threads"].update(found)
-    for key in ("versions", "available", "running", "declarations"):
+    for key in ("versions", "available", "running", "declarations", "providerStates"):
         data[key] = result[key]
     now = int(time.time())
     for entry, subject, state in events:
@@ -850,29 +888,51 @@ def read_cache(path):
     return cache
 
 
+def portable_resources(values):
+    if not isinstance(values, list) or len(values) > 20 or any(
+            not isinstance(key, str) or not re.fullmatch(PORTABLE_RESOURCE, key)
+            or key.split("/")[-1] in (".", "..") for key in values):
+        raise Problem("badShared")
+    return list(dict.fromkeys(values))
+
+
 def combine_registries(local, shared):
     if not isinstance(shared, dict) or shared.keys() != {"entries"} or not isinstance(shared["entries"], list):
         raise Problem("badShared")
     records = deepcopy(local)
     overlays = records.pop("overlays", {})
-    entries = records["entries"]
-    for entry in entries:
+    entries = {}
+    for entry in records["entries"]:
+        if entry["id"] in entries or entry["id"] in overlays:
+            raise Problem("duplicateId")
         entry["scope"] = "local"
+        entries[entry["id"]] = entry
+    # Upgrade the short-lived overlay format to complete local records. Older
+    # clients rewrite only daily and entries, even on a read.
+    for key, overlay in overlays.items():
+        entries[key] = {"id": key, "notes": "", "links": [], "packages": {},
+                        **overlay, "scope": "local", "sharedCopy": True}
+    records["entries"] = []
     for portable in shared["entries"]:
         if (not isinstance(portable, dict) or portable.keys() - set(SHARED_FIELDS)
                 or not {"id", "title", "notes", "links", "packages"} <= portable.keys()
-                or not re.fullmatch("[0-9a-f]{32}", portable["id"])):
+                or not isinstance(portable["id"], str) or not re.fullmatch("[0-9a-f]{32}", portable["id"])):
             raise Problem("badShared")
-        overlay = overlays.pop(portable["id"], {})
-        entries.append({"stage": "investigating", "fix": deepcopy(EMPTY_FIX),
-                        **overlay, **portable, "scope": "shared"})
-    # A deletion on another computer must not erase this machine's rollback instructions.
-    for key, overlay in overlays.items():
-        entries.append({"id": key, "notes": "", "links": [], "packages": {},
-                        **overlay, "scope": "local", "detached": True})
-    if len({entry["id"] for entry in entries}) != len(entries):
+        if "sharedFix" in portable:
+            portable_resources(portable["sharedFix"])
+        overlay = entries.pop(portable["id"], {})
+        if overlay:
+            prior = {key: overlay.pop(key) for key in SHARED_FIELDS if key in overlay}
+            if not overlay.pop("sharedCopy", False) and prior != portable:
+                overlay.setdefault("history", []).append({"at": int(time.time()), "investigation": prior})
+        records["entries"].append({"stage": "investigating", "fix": deepcopy(EMPTY_FIX),
+                                   **overlay, **portable, "scope": "shared"})
+    for entry in entries.values():
+        entry.pop("sharedCopy", None)
+    records["entries"] = [*entries.values(), *records["entries"]]
+    if len({entry["id"] for entry in records["entries"]}) != len(records["entries"]):
         raise Problem("duplicateId")
-    for entry in entries:
+    for entry in records["entries"]:
         for record in [entry, *entry.get("history", [])]:
             if "persistence" in record:
                 record["persistence"] = evidence.persistence(record["persistence"])
@@ -919,15 +979,13 @@ def split_state(data):
             if key in record:
                 cache["entries"][entry["id"]][key] = record.pop(key)
         scope = record.pop("scope", "local")
-        detached = record.pop("detached", False)
-        if scope == "local" and (not detached or any(record.get(k) for k in INVESTIGATION_FIELDS)):
+        if scope == "local":
             records["entries"].append(record)
             continue
-        portable = {key: record.pop(key) for key in SHARED_FIELDS if key in record}
-        if scope == "shared":
-            shared["entries"].append(portable)
-        if record != {"stage": "investigating", "fix": EMPTY_FIX}:
-            records.setdefault("overlays", {})[entry["id"]] = {"title": entry["title"], **record}
+        shared["entries"].append({key: record[key] for key in SHARED_FIELDS if key in record})
+        details = {key: value for key, value in record.items() if key not in SHARED_FIELDS}
+        if details != {"stage": "investigating", "fix": EMPTY_FIX}:
+            records["entries"].append({**record, "sharedCopy": True})
     return records, shared, cache
 
 
@@ -953,17 +1011,25 @@ def read_registry(path):
     return records
 
 
-def finish_transfer(pending, path, shared_path):
+def finish_transfer(pending, path, shared_path, *, recovering=False):
     # A move changes two files. Resume interrupted writes under the same lock,
     # but never overwrite a newer copy delivered by an external sync.
     transfer = json.loads(pending.read_text())
+    for target in (path, shared_path):
+        before, after = transfer[target.name]
+        current = read_registry(target)
+        if current not in (before, after):
+            pending.rename(pending.with_name(".transfer-conflict-" + uuid.uuid4().hex))
+            if not recovering:
+                raise Problem("stale")
+            return
     for target in (shared_path, path):
         before, after = transfer[target.name]
         current = read_registry(target)
-        if current != after:
-            if current != before:
-                raise Problem("stale")
+        if current == before:
             write_json(target, after)
+        elif current != after:
+            raise Problem("stale")
     pending.unlink()
 
 
@@ -978,7 +1044,7 @@ def registry():
     with (STATE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         if pending.exists():
-            finish_transfer(pending, path, shared_path)
+            finish_transfer(pending, path, shared_path, recovering=True)
         records = read_registry(path)
         shared = read_registry(shared_path)
         cache = read_cache(cache_path)
@@ -992,6 +1058,8 @@ def registry():
             raise Problem("stale")
         if runtime != cache:
             write_json(cache_path, runtime)
+        if write_local and records and records.get("overlays"):
+            write_json(STATE / ("registry-before-migration-" + uuid.uuid4().hex + ".json"), records)
         if write_local and write_shared:
             write_json(pending, {path.name: [records, updated], shared_path.name: [shared, portable]})
             finish_transfer(pending, path, shared_path)
@@ -1040,7 +1108,8 @@ def run(request):
             result = dispatch(data, request)
     files = {e["id"]: drift(e["fix"]) for e in data["entries"] if e["stage"] == "active"}
     return {**result, "drift": files,
-            "managed": {e["id"]: managed(data, e) for e in data["entries"] if e.get("persistence")},
+            "managed": {e["id"]: managed(data, e) for e in data["entries"] if e.get("persistence") or shared_resources(e)},
+            "deployment": {e["id"]: deployment(data, e) for e in data["entries"] if "sharedFix" in e},
             "conflicts": {e["id"]: conflicts(data, e) for e in data["entries"] if e["stage"] == "active"},
             "status": {e["id"]: status(data, e, files.get(e["id"], {})) for e in data["entries"]}}
 

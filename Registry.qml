@@ -40,6 +40,13 @@ FocusScope {
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   function statusOf(e) { return root.tracker.status[e.id] || "" }
+  function deploymentOf(e) { return root.tracker.deployment[e.id] || "" }
+  function groupOf(e) {
+    if (e.stage === "resolved") return "resolved"
+    if (attention(e)) return "attention"
+    if (e.stage === "active" || deploymentOf(e) === "installed") return "active"
+    return deploymentOf(e) ? "knownFixes" : "stage.investigating"
+  }
   function normalize(value) {
     return value.toLowerCase().replace(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/(?:issues|pull)\/(\d+)\/?(?:[?#].*)?$/, "$1#$2")
   }
@@ -50,13 +57,13 @@ FocusScope {
   // Updates, fixes that may be removable and changed fix files come first.
   function attention(e) {
     return e.changes.length > 0 || ["ready", "modified", "unchecked", "conflict", "trial", "persistence",
-      "released", "available", "restart"].includes(statusOf(e)) ||
+      "released", "available", "restart", "bootstrap"].includes(statusOf(e)) ||
       ["failed", "waiting"].includes(tracker.snapshot.activity?.[e.id]?.state)
   }
   function matches(e, query) {
     if (!query) return true
     return [e.title, e.notes, e.research?.summary || "", e.fix.change, ...e.fix.targets, ...e.links, ...(e.persistence || []).map(p => p.resource),
-            ...Object.keys(e.packages), ...e.links.map(ref => threads[ref]?.title || "")]
+            ...(e.sharedFix || []), ...Object.keys(e.packages), ...e.links.map(ref => threads[ref]?.title || "")]
       .some(value => value.toLowerCase().includes(query))
   }
   function summary(e) {
@@ -65,6 +72,7 @@ FocusScope {
     const status = statusOf(e)
     if (status === "ready" && e.stage === "active") return strings.t("removal")
     if (status === "modified" || status === "unchecked") return strings.t("reviewChanges")
+    if (!attention(e) && deploymentOf(e)) return strings.t("deployment." + deploymentOf(e))
     if (!attention(e) && !status && e.stage !== "resolved")
       return strings.t("research." + (e.research?.outcome || "unsearched"))
     if (!attention(e) && !status) return strings.t("stage." + e.stage)
@@ -679,9 +687,10 @@ FocusScope {
           readonly property var matching: root.entries.filter(e => root.matches(e, query))
           readonly property var resolved: matching.filter(e => e.stage === "resolved")
           readonly property var groups: [
-            {name: "attention", rows: matching.filter(e => e.stage !== "resolved" && root.attention(e))},
-            {name: "active", rows: matching.filter(e => e.stage === "active" && !root.attention(e))},
-            {name: "stage.investigating", rows: matching.filter(e => e.stage === "investigating" && !root.attention(e))}
+            {name: "attention", rows: matching.filter(e => root.groupOf(e) === "attention")},
+            {name: "active", rows: matching.filter(e => root.groupOf(e) === "active")},
+            {name: "knownFixes", rows: matching.filter(e => root.groupOf(e) === "knownFixes")},
+            {name: "stage.investigating", rows: matching.filter(e => root.groupOf(e) === "stage.investigating")}
           ]
           readonly property var filtered: groups.reduce((rows, group) => rows.concat(group.rows), []).concat(resolved)
           Layout.fillWidth: true
@@ -746,6 +755,9 @@ FocusScope {
           readonly property var record: root.entry || ({id: "", title: "", notes: "", stage: "investigating",
             changes: [], links: [], packages: {}, ready: [], fix: {change: "", targets: []}})
           readonly property string status: root.statusOf(record)
+          readonly property string deployment: root.deploymentOf(record)
+          readonly property string stageLabel: deployment && record.stage !== "active"
+            ? strings.t("deployment." + deployment) : strings.t("stage." + record.stage)
           readonly property var job: root.tracker.snapshot.activity?.[record.id]
           readonly property var owners: root.tracker.managed[record.id] || []
           readonly property var overlaps: root.tracker.conflicts[record.id] || []
@@ -753,6 +765,8 @@ FocusScope {
           readonly property var actions: {
             if (record.stage === "resolved") return ["recurrence"]
             if (record.trial) return ["verify", "restore"]
+            if (deployment === "bootstrap") return []
+            if (deployment && record.stage !== "active") return deployment === "installed" ? ["adopt"] : []
             if (["merged", "released"].includes(status) && !Object.values(record.packages).some(v => !!v))
               return ["release", record.stage === "active" ? "reviewFix" : "investigate"]
             if (record.stage === "active")
@@ -768,13 +782,18 @@ FocusScope {
           readonly property var matches: Object.keys(record.discovery?.matches || {}).filter(ref =>
             !record.links.includes(ref) && !suggestions.includes(ref))
           readonly property string outcome: record.research?.outcome || "unsearched"
-          readonly property var history: (record.history || []).filter(h => h.fix?.change || h.resolution || h.restored)
+          readonly property var history: (record.history || []).filter(h => h.fix?.change || h.resolution || h.restored || h.investigation)
           Caption { text: strings.t(detail.record.scope === "shared" ? "sharedInvestigation" : "thisComputer") }
           Label {
             color: root.attention(detail.record) ? Commons.Color.accent : root.dim
             text: detail.record.trial ? strings.t("status.trial")
-              : detail.status ? strings.t("statusLine").arg(strings.t("stage." + detail.record.stage)).arg(strings.t("status." + detail.status))
-              : strings.t("stage." + detail.record.stage)
+              : detail.status === "bootstrap" ? strings.t("status.bootstrap")
+              : detail.status ? strings.t("statusLine").arg(detail.stageLabel).arg(strings.t("status." + detail.status))
+              : detail.stageLabel
+          }
+          Label {
+            visible: detail.deployment === "bootstrap" || detail.deployment === "unknown"
+            text: detail.deployment === "bootstrap" ? strings.t("bootstrapHint") : strings.t("checkMiseHint")
           }
           Caption {
             visible: detail.overlaps.length > 0
@@ -864,6 +883,7 @@ FocusScope {
             Layout.fillWidth: true
             spacing: Style.space(2)
             Caption { text: strings.t("resolution") }
+            Label { visible: !!text; text: detail.record.resolution?.trial?.note || "" }
             Label { text: detail.record.resolution?.verification || "" }
           }
           RowLayout {
@@ -905,7 +925,7 @@ FocusScope {
           }
           Section {
             name: "ownership"
-            visible: detail.record.stage === "active"
+            visible: detail.record.stage === "active" || (detail.record.stage !== "resolved" && detail.owners.length > 0)
             note: detail.owners.length ? strings.t("mise").arg(detail.owners.map(p => p.resource.split(":")[0])
               .filter((name, i, all) => all.indexOf(name) === i).join(", ")) : strings.t("localOnly")
             Repeater {
@@ -923,6 +943,7 @@ FocusScope {
               }
             }
             Action {
+              visible: detail.record.stage === "active"
               text: strings.t("persist")
               onClicked: root.askAgent("persist")
             }
@@ -1187,11 +1208,16 @@ FocusScope {
               delegate: ColumnLayout {
                 id: past
                 required property var modelData
-                readonly property real when: modelData.resolution?.at || modelData.fix?.appliedAt || 0
+                readonly property real when: modelData.at || modelData.resolution?.at || modelData.trial?.at || modelData.fix?.appliedAt || 0
                 Layout.fillWidth: true
                 spacing: 0
                 Caption { visible: past.when > 0; text: root.date(past.when) }
+                Caption { visible: !!past.modelData.investigation; text: strings.t("detachedHistory") }
+                Label { visible: !!text; text: past.modelData.investigation?.title || "" }
+                Label { visible: !!text; text: past.modelData.investigation?.notes || "" }
+                Label { visible: !!text; text: past.modelData.investigation?.research?.summary || "" }
                 Label { visible: !!text; text: past.modelData.fix?.change || "" }
+                Label { visible: !!text; text: past.modelData.trial?.note || past.modelData.resolution?.trial?.note || "" }
                 Label { visible: !!text; text: past.modelData.resolution?.verification || "" }
                 Label { visible: !!text; text: past.modelData.restored || "" }
               }

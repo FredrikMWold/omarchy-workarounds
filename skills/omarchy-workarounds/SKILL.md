@@ -76,19 +76,16 @@ return the evidence without writing.
   files. This adds the affected targets automatically. Include any other
   targets in the JSON. Verify each installed block with `show ID`; unchanged
   means present, not functionally tested. Record how to test it separately.
-- If a package or plugin is managed by a provider, identify the source of
+- If a package is managed by a provider, identify the source of
   truth and the supported update path. Preserve profile boundaries. Never
   replace a provider-managed install with a local copy or link.
 
 ## Persistence and ownership
 
-1. For an existing fix, inspect `providers ID`. It matches configured
-   `omarchy-plugin` repositories to installed Git origins, and `pkgbuild`
-   receipts to pacman-owned targets. Verify candidates and their scope;
-   an empty list does not prove the fix is unmanaged. Workarounds works
-   without mise or its graphical plugin.
-2. Prefer the existing owner. Change plugin source through its repository
-   and normal update path. Prefer existing settings, packages, units or
+1. For an existing fix, inspect `providers ID`. It matches `pkgbuild` receipts
+   to pacman-owned targets. Verify candidates and their scope; an empty list
+   does not prove the fix is unmanaged.
+2. Prefer the existing owner. Use existing settings, packages, units or
    approved dotfile tracking for configuration. Leave experiments local.
 3. For a system fix needing its own files or upgrade hooks, prefer the
    existing `pkgbuild` provider. Propose a dedicated repository, PKGBUILD,
@@ -104,6 +101,9 @@ return the evidence without writing.
    `settings:omarchy.section.key` for a setting. Keep host facts out of shared
    records. Use `--mode /absolute/path` for permission changes. Run `check`
    and confirm `show ID` reflects both the declaration and installed state.
+   Shared fixes publish PKGBUILD resource names, not paths or profile names.
+   `deployment: bootstrap` means mise reports an install or update is needed
+   here. Preview it and ask before applying. `installed` is not a functional test.
 
 ## Review or remove
 

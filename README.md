@@ -28,13 +28,20 @@ To let coding agents use it, install the skill and the `workarounds` command:
 New problems default to **This computer only**. Turn on **Share investigation**
 in the editor, or pass `"scope": "shared"` to `add` or `update`. Review the
 title, notes, links, research and package thresholds first: those fields travel
-to other computers. Changes to them are shared in both directions. The fix,
-its targets, history, trial and resolution belong to this computer. A second
-computer sees the same investigation without assuming a fix is installed.
+to other computers. Changes to them are shared in both directions. Recording
+an active shared fix also shares that a fix was applied and its PKGBUILD
+resource names. Targets, rollback, history, trials and resolution stay here.
+
+The panel distinguishes a known shared fix from a package installed here.
+`workarounds show ID` reports `deployment` separately from the local record's
+`stage`. A shared fix without a local procedure can therefore show as active
+without inventing rollback instructions or verification.
 
 Turn sharing off (`"scope": "local"`) to keep the investigation here and
 remove it from the shared registry. Deleting or unsharing an investigation
 does not uninstall anything or discard another computer's local rollback steps.
+If the same ID returns, the shared investigation takes precedence and any
+different detached investigation is preserved in local history.
 
 **Save & investigate** asks the agent to look up the original diagnosis,
 upstream and distribution reports. **Investigate** is also available on
@@ -82,8 +89,8 @@ automatically reverted. For other changes use `fix --help`.
 
 ## Persistence and retirement
 
-`workarounds providers ID` suggests existing mise declarations from installed
-plugin Git origins and package ownership with a matching PKGBUILD receipt.
+`workarounds providers ID` suggests existing mise declarations from package
+ownership with a matching PKGBUILD receipt.
 Inspect the suggestions, then record the confirmed resources using `update ID`
 or `fix ID`. Both accept a `persistence` array, for example:
 
@@ -92,9 +99,12 @@ or `fix ID`. Both accept a `persistence` array, for example:
 ```
 
 The check looks for each resource across the active global mise configs,
-not the Mise panel. It never runs bootstrap. Older references are migrated
-without retaining profile names. An absent declaration, missing package or changed target
-needs review. `--mode` monitors file permissions separately from `--hash`.
+not the Mise panel. For shared PKGBUILDs declared here, it queries
+`mise bootstrap packages status --json`. Providers may contact their upstreams.
+**Bootstrap needed** means mise reports a missing or outdated package. Review
+and apply it separately, then use **Check now**. Workarounds never installs
+or removes packages. Unavailable status stays unknown; a declaration alone
+does not prove installation. `--mode` monitors permissions separately from `--hash`.
 
 **Rollback preview** shows the recorded procedure. The interactive agent
 checks current targets, overlapping fixes and provider ownership before asking
@@ -144,6 +154,13 @@ not the directory. No mise plugin or provider is required.
 - `cache.json`: never sync. Includes drafts, activity, search queries, observed
   versions, notification preferences and undo data. Locks and the temporary
   `.transfer` recovery file also stay local.
+
+Update Workarounds on all computers before sharing fixes. Version 1.9 cannot
+read the new format. On upgrade, existing local overlays are backed up in
+`registry-before-migration-*.json` and stored as full local entries so older
+single-registry readers cannot erase them. If external sync conflicts with an
+interrupted transfer, the current files win. The before/after copies remain
+in `.transfer-conflict-*` for manual recovery. Keep these backups private.
 
 With daily checks enabled, the plugin refreshes
 GitHub and package data in the background after saving and when due.

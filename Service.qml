@@ -14,6 +14,7 @@ Item {
   property var status: ({})
   property var drift: ({})
   property var managed: ({})
+  property var deployment: ({})
   property var conflicts: ({})
   property bool initialized: false
   readonly property bool briefing: brief.running
@@ -228,6 +229,7 @@ Item {
         if (JSON.stringify(reply.status) !== JSON.stringify(root.status)) root.status = reply.status
         if (JSON.stringify(reply.drift) !== JSON.stringify(root.drift)) root.drift = reply.drift
         if (JSON.stringify(reply.managed) !== JSON.stringify(root.managed)) root.managed = reply.managed
+        if (JSON.stringify(reply.deployment) !== JSON.stringify(root.deployment)) root.deployment = reply.deployment
         if (JSON.stringify(reply.conflicts) !== JSON.stringify(root.conflicts)) root.conflicts = reply.conflicts
         if (JSON.stringify(reply.data) !== JSON.stringify(root.snapshot)) {
           const previous = root.snapshot.activity
@@ -241,7 +243,8 @@ Item {
           const request = JSON.parse(payload)
           for (const id of request.updated || []) {
             const entry = root.snapshot.entries.find(e => e.id === id)
-            if (entry?.autoBrief && root.snapshot.daily && root.snapshot.activity?.[id]?.state !== "running"
+            if (entry?.autoBrief && root.snapshot.daily && entry.snooze !== -1 && !(entry.snooze > Date.now() / 1000)
+                && root.snapshot.activity?.[id]?.state !== "running"
                 && entry.changes.some(c => c.at === root.snapshot.lastAttempt && entry.links.some(ref =>
                     root.snapshot.threads[ref]?.public && (c.subject === ref || c.subject.startsWith(ref + " ")))))
               root.summarize(id, true)

@@ -25,6 +25,7 @@ def details(data, entry):
         "error": data.get("error", ""),
         "drift": files,
         "status": tracker.status(data, entry, files),
+        "deployment": tracker.deployment(data, entry),
         "managed": tracker.managed(data, entry),
         "conflicts": tracker.conflicts(data, entry),
         "activity": data.get("activity", {}).get(entry["id"]),
@@ -154,7 +155,7 @@ def parser():
             sub.add_argument("--verified", action="store_true", required=True)
     for command, description in {
         "add": 'Start investigating. JSON: {"title":"...", "scope":"local", "notes":"...", "links":["owner/repo#1"], "packages":{"name":"1.0","unknown":""}}. Use "shared" to share the investigation, not the local fix.',
-        "update": 'Patch add fields, scope (local or shared), or active persistence: [{"resource":"pkgbuild:owner/repo","package":"name"}]. Collections replace in full. Optional search: public GitHub query sent on checks (empty disables).',
+        "update": 'Patch add fields, scope (local or shared), or active persistence: [{"resource":"pkgbuild:owner/repo","package":"name"}]. Collections replace in full. Shared fixes include PKGBUILD resource names. Optional search: public GitHub query sent on checks (empty disables).',
         "fix": 'Run research ID before activation. Record the applied fix. JSON: {"change":"...", "targets":["/path"], "rollback":"...", "verify":"...", "original":"backup or prior values"}',
         "resolve": 'Record a verified resolution, without changing the system. JSON: {"verification":"result"}',
     }.items():
@@ -212,6 +213,7 @@ def execute(args, stream):
     with tracker.registry() as data:
         if args.command == "list":
             return [dict(id=e["id"], title=e["title"], stage=e["stage"], scope=e["scope"],
+                         deployment=tracker.deployment(data, e),
                          researchStatus=e.get("research", {}).get("outcome", "unsearched")) for e in data["entries"]
                     if not args.active or e["stage"] == "active"]
         if args.command == "review":

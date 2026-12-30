@@ -8,10 +8,10 @@ import subprocess
 import tomllib
 
 
-def output(*args):
+def output(*args, timeout=8):
     try:
         return subprocess.run(args, cwd=Path.home(), capture_output=True, text=True,
-                              env={**os.environ, "LC_ALL": "C"}, timeout=8).stdout
+                              env={**os.environ, "LC_ALL": "C"}, timeout=timeout).stdout
     except (OSError, UnicodeError, subprocess.TimeoutExpired):
         return ""
 
@@ -86,18 +86,9 @@ def configs():
 def providers(entry):
     """Suggestions only: require both a declared resource and local ownership evidence."""
     candidates = []
-    directory = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config") / "omarchy/plugins"
     state = Path(os.environ.get("XDG_STATE_HOME") or Path.home() / ".local/state") / "mise-pkgbuild"
     targets = [Path(t).expanduser() for t in entry["fix"]["targets"] if t.startswith(("/", "~/"))]
     owned = set(output("pacman", "-Qqo", "--", *map(str, targets)).splitlines()) if targets else set()
-    plugins = {directory / path.relative_to(directory).parts[0] for path in targets
-               if path.is_relative_to(directory) and len(path.relative_to(directory).parts) > 1}
-    origins = set()
-    for folder in plugins:
-        url = output("git", "config", "--no-includes", "--file", str(folder / ".git/config"), "remote.origin.url")
-        match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+)", url.strip())
-        if match:
-            origins.add(match[1].removesuffix(".git").lower())
     for config in (configs() or {}).values():
         if not config:
             continue
@@ -106,8 +97,6 @@ def providers(entry):
             if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
                 continue
             item = {"resource": key}
-            if provider == "omarchy-plugin" and repo.lower() in origins:
-                candidates.append(item)
             if provider == "pkgbuild":
                 try:
                     receipt = state / ("github.com_" + repo.lower().replace("/", "_"))
@@ -145,6 +134,29 @@ def declarations(items):
         elif None not in seen.values():
             results[key] = "absent"
     return results
+
+
+def package_states(resources):
+    """One read-only query per poll. Providers may report an outdated build as missing."""
+    if not resources:
+        return {}
+    try:
+        report = json.loads(output("mise", "bootstrap", "packages", "status", "--json", timeout=30))
+    except ValueError:
+        return {}
+    if not isinstance(report, dict):
+        return {}
+    states = {}
+    for provider, group in report.items():
+        if not isinstance(group, dict) or group.get("available") is not True or not isinstance(group.get("packages"), list):
+            continue
+        for item in group["packages"]:
+            if not isinstance(item, dict) or item.get("desired_state") != "present":
+                continue
+            key = f"{provider}:{item.get('package')}"
+            if key in resources and item.get("state") in ("installed", "missing", "outdated"):
+                states[key] = item["state"]
+    return states
 
 
 def release(graphql, owner, repo, merge):
