@@ -81,6 +81,7 @@ class TrackerTests(unittest.TestCase):
                             stage="active", change="Override", targets="/etc/tool.conf\ntool.service",
                             rollback="Remove only the override", verify="Check after restart",
                             links="https://github.com/Org/tool/pull/42#comment org/tool#42",
+                            summary="Checked maintainer PR", roles={"org/tool#42": "upstream"},
                             packages="tool>=1.0-10")
 
     def cli(self, *args, payload=None):
@@ -89,6 +90,96 @@ class TrackerTests(unittest.TestCase):
     def save_and_check(self):
         key = tracker.run(self.request)["selected"]
         return {**tracker.run({"action": "check"}), "selected": key}
+
+    def test_activation_requires_research_and_empty_results_are_not_failures(self):
+        key = self.cli("add", payload={"title": "Suspend"})["id"]
+        fix = {"change": "bounded wait", "targets": ["hook"], "rollback": "restore", "verify": "sleep"}
+        self.assertEqual(self.cli("show", key)["researchStatus"], "unsearched")
+        for outcome in ("unsearched", "incomplete"):
+            if outcome == "incomplete":
+                self.cli("research", key, payload={"outcome": outcome, "summary": "GitHub unavailable"})
+            with self.assertRaisesRegex(tracker.Problem, "researchRequired"):
+                self.cli("fix", key, payload=fix)
+        with self.assertRaisesRegex(tracker.Problem, "researchRequired"):
+            tracker.run({**self.request, "summary": ""})
+        self.cli("research", key, payload={"outcome": "none", "summary": "Checked vendor and package tracker"})
+        self.assertEqual(self.cli("fix", key, payload=fix)["researchStatus"], "none")
+        self.cli("update", key, payload={"links": ["other/tool#1"]})
+        self.assertEqual(self.cli("show", key)["researchStatus"], "incomplete")
+        with self.assertRaisesRegex(tracker.Problem, "researchRequired"):
+            self.cli("fix", key, payload=fix)
+        for bad in ({"outcome": "none"}, {"outcome": "matched"}, {"outcome": "matched", "roles": {"other/tool#1": "fix"}}):
+            with self.assertRaisesRegex(tracker.Problem, "badResearch"):
+                self.cli("research", key, payload={**bad, "summary": "Checked"})
+
+    def test_downstream_merge_and_related_closure_are_not_removal_signals(self):
+        key = self.cli("add", payload={"title": "Suspend", "links": ["org/tool#42"]})["id"]
+        roles = {"Org/Tool#42": "downstream", "other/distro#3": "related"}
+        self.cli("research", key, payload={"outcome": "matched", "roles": roles, "summary": "Other distro only"})
+        self.cli("fix", key, payload={"change": "timeout", "targets": ["hook"], "rollback": "undo", "verify": "wake"})
+        self.fetch.return_value["other/distro#3"] = {"kind": "Issue", "state": "OPEN"}
+        self.cli("check")
+        self.fetch.return_value["org/tool#42"].update(state="MERGED", merge="a"*40)
+        self.fetch.return_value["other/distro#3"]["state"] = "CLOSED"
+        with patch.object(evidence, "release") as release:
+            self.cli("check")
+            release.assert_not_called()
+        entry = self.cli("review")[0]
+        self.assertEqual(entry["signals"], [])
+        self.assertEqual(entry["status"], "")
+        self.assertEqual([e["state"] for e in entry["changes"]], ["contextChanged"] * 2)
+        self.cli("research", key, payload={"outcome": "matched", "summary": "Now tracking vendor",
+                 "roles": {"org/tool#42": "upstream"}})
+        self.assertEqual(self.cli("review")[0]["signals"], ["org/tool#42"])
+        self.assertEqual(self.cli("show", key)["roles"]["other/distro#3"], "related")
+
+    def test_legacy_links_are_monitored_but_not_verified_by_refresh(self):
+        key = tracker.run(self.request)["selected"]
+        with tracker.registry() as data:
+            legacy = data["entries"][0]
+            del legacy["roles"], legacy["research"]
+        self.fetch.return_value["org/tool#42"]["state"] = "MERGED"
+        self.cli("check")
+        prior = self.cli("review")[0]
+        self.assertEqual(prior["researchStatus"], "unsearched")
+        self.assertEqual(prior["signals"], [])
+        self.assertEqual(prior["threads"]["org/tool#42"]["state"], "MERGED")
+        self.cli("research", key, payload={"outcome": "matched", "summary": "Maintainer repository",
+                                         "roles": {"org/tool#42": "upstream"}})
+        with self.assertRaisesRegex(tracker.Problem, "stale"):
+            tracker.run({**self.request, "id": key, "expected": prior})
+        self.assertEqual(self.cli("review")[0]["signals"], ["org/tool#42"])
+
+    def test_public_discovery_is_opt_in_local_and_never_confirms_a_match(self):
+        key = self.cli("add", payload={"title": "Private symptom", "notes": "private logs"})["id"]
+        node = {"__typename": "PullRequest", "number": 4, "title": "Sleep\nfix",
+                "repository": {"nameWithOwner": "Org/Tool", "isPrivate": False}}
+        response = {"q0": {"nodes": [node, {**node, "repository": {"nameWithOwner": "org/private", "isPrivate": True}}]}}
+        with patch.object(tracker, "graphql", return_value=response) as query:
+            self.cli("check")
+            query.assert_not_called()
+            self.cli("update", key, payload={"search": "DisplayLink FIFO"})
+            tracker.run({"action": "packages"})
+            query.assert_not_called()
+            self.assertEqual(self.cli("check")["changes"], 1)
+            self.assertEqual(query.call_args.args[1], {"q0": "DisplayLink FIFO is:public sort:updated-desc"})
+            self.assertEqual(self.cli("check")["changes"], 0)
+            entry = self.cli("show", key)
+            self.assertEqual(entry["links"], [])
+            self.assertEqual(entry["researchStatus"], "unsearched")
+            self.assertEqual(entry["discovery"]["matches"], {"org/tool#4": {"kind": "PullRequest", "title": "Sleep fix"}})
+            query.side_effect = tracker.Problem("githubError")
+            self.assertEqual(self.cli("check")["error"], "searchError")
+            self.assertTrue(self.cli("show", key)["discovery"]["matches"])
+            tracker.run({"action": "dismissMatch", "id": key, "ref": "org/tool#4"})
+            query.side_effect = None
+            self.assertEqual(self.cli("check")["changes"], 0)
+            self.assertFalse(self.cli("show", key)["discovery"]["matches"])
+            self.assertNotIn("DisplayLink FIFO", (tracker.STATE / "registry.json").read_text())
+            self.cli("update", key, payload={"search": ""})
+            query.reset_mock()
+            self.cli("check")
+            query.assert_not_called()
 
     def test_offline_save_and_concurrent_edit_during_refresh(self):
         key = tracker.run(self.request)["selected"]
@@ -143,6 +234,7 @@ class TrackerTests(unittest.TestCase):
         path.chmod(0o644)
         item = {"resource": "pkgbuild:org/my-fix", "profile": "laptop", "package": "my-fix"}
         key = self.cli("add", payload={"title": "Suspend"})["id"]
+        self.cli("research", key, payload={"outcome": "none", "summary": "No vendor reports"})
         self.cli("fix", key, "--mode", str(path), payload={"targets": [str(path)], "change": "disable",
                  "rollback": "restore", "verify": "resume", "persistence": [item]})
         with patch("evidence.configs", return_value={"laptop": {"bootstrap": {"packages": {item["resource"]: "latest"}}}}):
@@ -200,7 +292,7 @@ class TrackerTests(unittest.TestCase):
         key = tracker.run(self.request)["selected"]
         with self.assertRaisesRegex(tracker.Problem, "duplicate"):
             self.cli("add", payload={"title": "Another title", "links": ["Org/Tool#42"]})
-        tracker.run({**self.request, "title": "Another fix", "links": ""})
+        tracker.run({**self.request, "title": "Another fix", "links": "", "roles": {}})
         entry = self.cli("show", key)
         self.assertEqual(entry["conflicts"], ["Another fix"])
         self.assertEqual(entry["status"], "conflict")
@@ -244,6 +336,7 @@ class TrackerTests(unittest.TestCase):
         git("commit", "-qam", "workaround")
         rev = git("rev-parse", "HEAD")
         key = self.cli("add", payload={"title": "Double click"})["id"]
+        self.cli("research", key, payload={"outcome": "none", "summary": "No reports in plugin repo"})
         args = ("fix", key, "--commit", str(repo), rev)
         payload = {"change": "mask", "verify": "click", "rollback": "remove mask"}
         panel.write_text("unrelated update\n" + panel.read_text())
@@ -350,6 +443,8 @@ class TrackerTests(unittest.TestCase):
         entry = self.cli("add", payload={"title": "Wake", "links": ["org/tool#42"], "packages": {"tool": "1.0-10"}})
         key = entry["id"]
         self.assertEqual(self.cli("list", "--active"), [])
+        self.cli("research", key, payload={"outcome": "matched", "summary": "Confirmed vendor PR",
+                                         "roles": {"org/tool#42": "upstream"}})
         fix = dict(change="override", targets=[str(target), "tool.service"], rollback="restore",
                    verify="wake test", original="backup path")
         self.cli("fix", key, "--hash", str(target), payload=fix)

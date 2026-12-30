@@ -27,9 +27,35 @@ JSON object on stdin via a quoted heredoc. Keep secrets out of records.
   plain sentences; the panel shows only the first three lines. Put evidence and
   uncertainties below it, and replace outdated findings. For a recurrence, link
   a new investigation to the resolved ID in its notes.
-- `check` refreshes issue status and installed packages. Keep fixed versions
-  empty until a release containing the fix is identified. A link is not consent
-  to follow the thread; following and deleting are done in the panel.
+### Upstream investigation
+
+For investigation, adoption of an existing fix **and** implementation, finish
+these steps before applying or registering a fix. For report-only requests
+return the evidence without writing.
+
+1. Trace the symptom to the affected file, package and project. Recover the
+   original diagnosis from available history, including older sessions. Search
+   by symptom, filenames and distinctive public identifiers, not just the
+   current workaround name or a short recent time window.
+2. Check upstream issues, open and closed PRs, release notes, the installed
+   distribution's package source and other distributions' reports. Read
+   relevant comments and diffs. Verify matches against the failure mechanism.
+   `check` refreshes known threads and optional search suggestions; it does
+   not complete an investigation. Never publish private data, enable a saved
+   search without explicit consent, or subscribe on the user's behalf.
+3. Run `workarounds research ID` with a `summary` of sources searched,
+   findings and uncertainty. Include exact comment URLs when material.
+   Use `outcome: matched` and classify each verified link in `roles`:
+   `upstream` for the responsible project or package supplying this machine,
+   `downstream` for another distribution's fix, `related` for corroborating
+   reports. Roles merge existing links; inspect unclassified links too.
+   With no matches use `none`. If blocked use `incomplete`, report what is
+   missing and stop. Confirm `show ID` reports `researchStatus` of `matched`
+   or `none` before proceeding. Keep fixed versions empty until the package
+   shipping the verified upstream fix is identified.
+
+### Apply or adopt
+
 - When asked to implement, apply the smallest reversible fix and verify its
   intended effect. Register the actual changes with `fix ID` including exact
   file paths, services or commits, original values or backup locations, selective
@@ -76,7 +102,9 @@ JSON object on stdin via a quoted heredoc. Keep secrets out of records.
 
 1. Run `check` then `review` (or `show ID` for a single investigation). Report
    each requested fix as needed, a removal candidate, or uncertain. A closed
-   issue, merged PR or package threshold is only a lead. Verify upstream release
+   upstream issue, merged PR or package threshold is only a lead. Related,
+   downstream and unclassified links are context, never removal signals.
+   Flag missing or incomplete research. Verify upstream release
    inclusion, the installed and running versions, and whether the original
    failure is covered. Flag stale data and unavailable checks.
 2. Inspect current targets against the recorded change, hashes and backups.

@@ -21,6 +21,9 @@ FocusScope {
   property bool investigateAfterSave: false
   property bool restoring: false
   property bool draftEdited: false
+  property var roles: ({})
+  readonly property var formLinks: links.value.split(/\s+/).map(normalize)
+    .filter((ref, i, refs) => /^[a-z0-9-]+\/[a-z0-9_.-]+#[1-9][0-9]*$/.test(ref) && refs.indexOf(ref) === i)
   property real listScroll: 0
   readonly property var entries: root.tracker.snapshot.entries.slice().sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned))
   readonly property var threads: root.tracker.snapshot.threads
@@ -52,7 +55,7 @@ FocusScope {
   }
   function matches(e, query) {
     if (!query) return true
-    return [e.title, e.notes, e.fix.change, ...e.fix.targets, ...e.links, ...(e.persistence || []).map(p => p.resource),
+    return [e.title, e.notes, e.research?.summary || "", e.fix.change, ...e.fix.targets, ...e.links, ...(e.persistence || []).map(p => p.resource),
             ...Object.keys(e.packages), ...e.links.map(ref => threads[ref]?.title || "")]
       .some(value => value.toLowerCase().includes(query))
   }
@@ -62,6 +65,8 @@ FocusScope {
     const status = statusOf(e)
     if (status === "ready" && e.stage === "active") return strings.t("removal")
     if (status === "modified" || status === "unchecked") return strings.t("reviewChanges")
+    if (!attention(e) && !status && e.stage !== "resolved")
+      return strings.t("research." + (e.research?.outcome || "unsearched"))
     if (!attention(e) && !status) return strings.t("stage." + e.stage)
     if (!attention(e) && status === "waiting") return strings.t("waiting")
     return strings.t("status." + (["", "waiting"].includes(status) ? "updated" : status))
@@ -163,6 +168,10 @@ FocusScope {
     titleField.text = v.title
     notes.value = v.notes
     links.value = v.links
+    roles = v.classification ? JSON.parse(v.classification) : original?.roles || {}
+    findings.value = v.summary || ""
+    queryField.text = v.search || ""
+    fields.showSearch = !!queryField.text
     packages.value = v.packages
     change.value = v.change
     targets.value = v.targets
@@ -187,6 +196,7 @@ FocusScope {
   function values() {
     return form === "resolve" ? {verification: verification.value, removed: removed.checked}
       : {title: titleField.text, notes: notes.value, links: links.value, packages: packages.value,
+         summary: findings.value, search: queryField.text, classification: JSON.stringify(roles),
          change: change.value, targets: targets.value, rollback: rollback.value, verify: verify.value}
   }
   function start(kind) {
@@ -200,6 +210,10 @@ FocusScope {
       titleField.text = e ? e.title : ""
       notes.value = e ? e.notes : ""
       links.value = e ? e.links.join("\n") : ""
+      roles = e?.roles || {}
+      findings.value = ""
+      queryField.text = e?.search || ""
+      fields.showSearch = !!queryField.text
       packages.value = e ? Object.keys(e.packages).map(n => n + (e.packages[n] ? ">=" + e.packages[n] : "")).join(" ") : ""
       change.value = e ? e.fix.change : ""
       targets.value = e ? e.fix.targets.join("\n") : ""
@@ -229,9 +243,11 @@ FocusScope {
       return
     }
     const v = values()
-    const hasFix = [v.change, v.targets, v.rollback, v.verify].some(text => text.trim())
+    v.roles = {}
+    for (const ref of formLinks) if (roles[ref]) v.roles[ref] = roles[ref]
+    delete v.classification
     root.tracker.run(Object.assign(v, {action: "save", id: currentId, expected: original, allowDuplicate: distinct,
-      stage: original?.stage === "resolved" ? "resolved" : hasFix ? "active" : "investigating"}))
+      stage: original?.stage === "resolved" ? "resolved" : fields.hasFix ? "active" : "investigating"}))
   }
   function send(action, extra) {
     root.tracker.run(Object.assign({action: action, id: currentId, expected: form ? original : entry}, extra || {}))
@@ -553,7 +569,7 @@ FocusScope {
         onClicked: root.toggle("menu")
       }
       Action {
-        visible: root.form === "edit" && !root.original && !fields.fixed
+        visible: root.form === "edit" && root.original?.stage !== "resolved" && (!fields.hasFix || root.original?.stage === "active")
         enabled: !root.tracker.busy
         text: strings.t("saveInvestigate")
         tooltipText: strings.t("investigateTip")
@@ -743,6 +759,9 @@ FocusScope {
               if (!record.links.includes(pr) && !items.includes(pr)) items.push(pr)
             return items
           }, [])
+          readonly property var matches: Object.keys(record.discovery?.matches || {}).filter(ref =>
+            !record.links.includes(ref) && !suggestions.includes(ref))
+          readonly property string outcome: record.research?.outcome || "unsearched"
           readonly property var history: (record.history || []).filter(h => h.fix?.change || h.resolution || h.restored)
           Label {
             color: root.attention(detail.record) ? Commons.Color.accent : root.dim
@@ -839,6 +858,23 @@ FocusScope {
             spacing: Style.space(2)
             Caption { text: strings.t("resolution") }
             Label { text: detail.record.resolution?.verification || "" }
+          }
+          RowLayout {
+            visible: detail.record.stage !== "resolved"
+            Layout.fillWidth: true
+            Caption {
+              color: ["unsearched", "incomplete"].includes(detail.outcome) ? Commons.Color.accent : root.dim
+              text: detail.record.research
+                ? strings.t("statusLine").arg(strings.t("research." + detail.outcome)).arg(root.date(detail.record.research.at))
+                : strings.t("research.unsearched")
+            }
+            Action {
+              visible: !detail.actions.includes("investigate")
+              enabled: detail.job?.state !== "running"
+              text: strings.t(detail.record.research ? "investigateMore" : "investigate")
+              tooltipText: strings.t("investigateTip")
+              onClicked: root.askAgent("investigate")
+            }
           }
           RowLayout {
             Layout.topMargin: Style.space(4)
@@ -951,17 +987,55 @@ FocusScope {
           }
           Section {
             name: "upstream"
-            visible: detail.record.links.length > 0 || Object.keys(detail.record.packages).length > 0
+            visible: detail.record.stage !== "resolved" || !!detail.record.research || detail.record.links.length > 0 || Object.keys(detail.record.packages).length > 0
             readonly property int openThreads: detail.record.links.filter(ref => root.threads[ref]?.state === "OPEN").length
             note: !detail.record.links.length ? ""
               : openThreads === detail.record.links.length ? strings.t("openCount").arg(Commons.I18n.formatNumber(openThreads))
               : strings.t("openOf").arg(Commons.I18n.formatNumber(openThreads)).arg(Commons.I18n.formatNumber(detail.record.links.length))
+            Label {
+              visible: !!text
+              text: detail.record.research?.summary || ""
+            }
+            Caption {
+              visible: !!detail.record.search && detail.record.stage !== "resolved"
+              text: strings.t("queryLine").arg(detail.record.search || "").arg(detail.record.discovery?.failed
+                ? strings.t("searchError") : detail.record.discovery?.at ? strings.t("checked").arg(root.date(detail.record.discovery.at))
+                : strings.t("notChecked"))
+            }
+            Repeater {
+              model: detail.record.stage !== "resolved" ? detail.matches : []
+              delegate: RowLayout {
+                id: match
+                required property string modelData
+                readonly property var item: detail.record.discovery?.matches?.[modelData] || ({})
+                Layout.fillWidth: true
+                ColumnLayout {
+                  Layout.fillWidth: true
+                  Caption { text: strings.t("possibleMatch").arg(match.modelData) }
+                  Label { text: match.item.title || match.modelData; maximumLineCount: 2; elide: Text.ElideRight }
+                }
+                Action {
+                  text: strings.t("view")
+                  onClicked: root.openThread(match.modelData, match.item.kind)
+                }
+                Action {
+                  text: strings.t("track")
+                  onClicked: root.send("link", {ref: match.modelData})
+                }
+                IconAction {
+                  iconText: "\u{F0156}"
+                  tooltipText: strings.t("read")
+                  onClicked: root.send("dismissMatch", {ref: match.modelData})
+                }
+              }
+            }
             Repeater {
               model: detail.record.links
               delegate: RowLayout {
                 id: threadRow
                 required property string modelData
                 readonly property var thread: root.threads[modelData] || ({})
+                readonly property string role: detail.record.roles?.[modelData] || "unclassified"
                 readonly property bool known: !!thread.kind && !root.tracker.snapshot.failed.includes(modelData)
                 readonly property bool followed: thread.subscription === "SUBSCRIBED"
                 readonly property string stateKey: thread.state !== "CLOSED" ? thread.state || "unavailable"
@@ -991,7 +1065,11 @@ FocusScope {
                       : strings.t("statusLine").arg(threadRow.modelData).arg(strings.t(threadRow.known ? threadRow.stateKey : "unavailable"))
                   }
                   Caption {
-                    visible: !!threadRow.thread.release || !!threadRow.thread.releaseError
+                    text: strings.t("role." + threadRow.role)
+                    color: threadRow.role === "upstream" ? Commons.Color.accent : root.dim
+                  }
+                  Caption {
+                    visible: threadRow.role === "upstream" && (!!threadRow.thread.release || !!threadRow.thread.releaseError)
                     text: threadRow.thread.release ? strings.t("included").arg(threadRow.thread.release) : strings.t("releaseError")
                   }
                 }
@@ -1118,6 +1196,8 @@ FocusScope {
           id: fields
           property bool packaged: false
           property bool fixed: false
+          property bool showSearch: false
+          readonly property bool hasFix: !!(change.value.trim() || targets.value.trim() || rollback.value.trim() || verify.value.trim())
           visible: root.form === "edit"
           Layout.fillWidth: true
           spacing: Style.space(10)
@@ -1143,6 +1223,62 @@ FocusScope {
           }
           Field { id: notes; label: strings.t("notes") }
           Field { id: links; label: strings.t("links"); hint: "owner/repo#123" }
+          Repeater {
+            model: root.form === "edit" && root.original?.stage !== "resolved" ? root.formLinks : []
+            delegate: ColumnLayout {
+              id: classification
+              required property string modelData
+              Layout.fillWidth: true
+              Caption { text: classification.modelData }
+              Flow {
+                Layout.fillWidth: true
+                spacing: Style.space(4)
+                Repeater {
+                  model: ["related", "downstream", "upstream"]
+                  delegate: Action {
+                    required property string modelData
+                    selected: root.roles[classification.modelData] === modelData
+                    bordered: selected
+                    text: strings.t("role." + modelData)
+                    tooltipText: strings.t("roleTip." + modelData)
+                    onClicked: {
+                      const next = Object.assign({}, root.roles)
+                      next[classification.modelData] = modelData
+                      root.roles = next
+                    }
+                  }
+                }
+              }
+            }
+          }
+          Field {
+            id: findings
+            visible: root.original?.stage !== "resolved"
+            label: strings.t("researchSummary")
+            hint: strings.t("researchHint")
+          }
+          Caption {
+            visible: fields.fixed && !["active", "resolved"].includes(root.original?.stage)
+              && !["matched", "none"].includes(root.original?.research?.outcome)
+            text: strings.t("researchRequired")
+          }
+          Action {
+            visible: !fields.showSearch && root.original?.stage !== "resolved"
+            text: strings.t("watchSearch")
+            foreground: root.dim
+            onClicked: {
+              fields.showSearch = true
+              queryField.forceActiveFocus()
+            }
+          }
+          Caption { visible: queryField.visible; text: strings.t("searchConsent") }
+          TextField {
+            id: queryField
+            visible: fields.showSearch && root.original?.stage !== "resolved"
+            Layout.fillWidth: true
+            maximumLength: 160
+            placeholderText: strings.t("searchHint")
+          }
           Field { id: packages; visible: fields.packaged; label: strings.t("packages"); hint: "hyprland>=0.57.2" }
           Action {
             visible: !fields.fixed

@@ -23,6 +23,33 @@ To let coding agents use it, install the skill and the `workarounds` command:
 /usr/bin/python3 -B ~/.config/omarchy/plugins/fredrik.workarounds/launcher.py --agents
 ```
 
+## Investigating a problem
+
+**Save & investigate** asks the agent to look up the original diagnosis,
+upstream and distribution reports. **Investigate** is also available on
+active fixes. A refresh, a pasted link or an agent progress message does not
+count as research. Before activating a fix, record the investigation in the
+editor or use the CLI:
+
+```sh
+workarounds research ID <<'JSON'
+{"outcome":"matched","summary":"Checked the vendor tracker and distro patches. Only the other distro has a patch.","roles":{"vendor/tool#12":"upstream","other/packages#34":"downstream","community/forum#56":"related"}}
+JSON
+```
+
+Roles merge with existing links. Only **Upstream** counts toward merge,
+release and review signals. Existing unclassified links stay monitored but
+do not imply a fix. Use `none` with a search summary if nothing matched,
+or `incomplete` if blocked. Changing the link set requires another review.
+
+For ongoing discovery, enter a public GitHub query in the editor or use
+`update ID` with `{"search":"repo:owner/project suspend"}`. This machine
+sends only that query to GitHub search during manual and enabled daily
+checks. Clear it to stop. Up to ten recently updated public results appear
+under **Upstream**. View, dismiss or track them; a suggestion is not verified
+evidence and tracking does not subscribe. Queries and results stay in the
+local cache, separate from the recorded investigation.
+
 ## Tracking an existing fix
 
 Open a problem and choose **More → Record existing fix** to have an agent
@@ -80,7 +107,7 @@ enables a weekly digest. Mute and snooze affect this machine only.
 Interactive agent actions use Omarchy's default agent. `report ID` records
 progress, requests for input and completion. **Summarize upstream** optionally
 uses Copilot CLI in the background with tools disabled. It sends only cached
-public GitHub titles, references and status, never local notes or file contents.
+public GitHub titles, references, classifications and status, never local notes or file contents.
 Automatic summaries require separate per-problem consent and use account
 credits. They pause when muted or when daily checks are off.
 

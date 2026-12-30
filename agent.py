@@ -16,6 +16,8 @@ def details(data, entry):
     files = tracker.drift(entry["fix"]) if entry["stage"] == "active" else {}
     return {
         **entry,
+        "researchStatus": entry.get("research", {}).get("outcome", "unsearched"),
+        "upstream": tracker.upstream(entry),
         "threads": {ref: data["threads"].get(ref) for ref in entry["links"]},
         "failed": [ref for ref in entry["links"] if ref in data["failed"]],
         "versions": {name: data["versions"].get(name) for name in entry["packages"]},
@@ -37,7 +39,7 @@ def review(data):
             continue
         item = details(data, entry)
         signals = [ref for ref, thread in item["threads"].items()
-                   if ref not in item["failed"] and thread and (thread["state"] == "MERGED" or (
+                   if ref in item["upstream"] and ref not in item["failed"] and thread and (thread["state"] == "MERGED" or (
                        thread["kind"] == "Issue" and thread["state"] == "CLOSED"
                        and thread.get("reason") not in ("NOT_PLANNED", "DUPLICATE")))]
         yield {**item, "signals": signals + entry.get("ready", [])}
@@ -53,8 +55,8 @@ def strings(values):
 def save(data, entry, args, fields, captured):
     command = args.command
     allowed = {
-        "add": {"title", "notes", "links", "packages"},
-        "update": {"title", "notes", "links", "packages", "persistence"},
+        "add": {"title", "notes", "links", "packages", "search"},
+        "update": {"title", "notes", "links", "packages", "persistence", "search"},
         "fix": {"change", "targets", "rollback", "verify", "original", "persistence"},
         "resolve": {"verification"},
     }
@@ -63,7 +65,7 @@ def save(data, entry, args, fields, captured):
     for key, value in fields.items():
         if key not in ("links", "packages", "targets", "persistence") and (
                 not isinstance(value, str) or len(value) > 4000
-                or (not value.strip() and key not in ("notes", "original"))):
+                or (not value.strip() and key not in ("notes", "original", "search"))):
             raise tracker.Problem(f"Invalid {key}")
 
     stage = entry.get("stage", "investigating")
@@ -89,6 +91,7 @@ def save(data, entry, args, fields, captured):
     key = tracker.edit(data, {
         "id": entry.get("id"), "stage": stage,
         "replaceFix": command == "fix", "allowDuplicate": getattr(args, "distinct", False),
+        **({"search": fields["search"]} if "search" in fields else {}),
         **({"persistence": fields["persistence"]} if "persistence" in fields else {}),
         "title": fields.get("title", entry.get("title", "")),
         "notes": fields.get("notes", entry.get("notes", "")),
@@ -134,11 +137,15 @@ def parser():
     panel.add_argument("--new", action="store_true")
     panel.add_argument("--search", action="store_true")
     for name, description in {
+        "research": ('Record a verified search. JSON: {"outcome":"matched","summary":"Where searched and what applies",'
+                     '"roles":{"owner/repo#1":"related","owner/repo#2":"downstream","owner/repo#3":"upstream"}}. '
+                     'Roles merge into existing links. Classify all matches; use "none" for no matches or '
+                     '"incomplete" if blocked. Only upstream links can signal a fix.'),
         "trial": 'After approved removal: {"note":"What changed and what remains to test"}',
         "restore": 'After verified restoration: {"note":"Verification evidence"}',
         "report": 'Agent progress: {"state":"running|waiting|done|failed","note":"Summary or next step"}',
     }.items():
-        sub = commands.add_parser(name, description=description)
+        sub = commands.add_parser(name, description=description, help=description.split(":")[0].split(".")[0])
         sub.add_argument("id")
         if name == "trial":
             sub.add_argument("--removed", action="store_true", required=True)
@@ -146,8 +153,8 @@ def parser():
             sub.add_argument("--verified", action="store_true", required=True)
     for command, description in {
         "add": 'Start investigating. JSON: {"title":"...", "notes":"...", "links":["owner/repo#1"], "packages":{"name":"1.0","unknown":""}}',
-        "update": 'Patch add fields or active persistence: [{"resource":"pkgbuild:owner/repo","profile":"laptop","package":"name"}]. Collections replace in full.',
-        "fix": 'Record the applied fix. JSON: {"change":"...", "targets":["/path"], "rollback":"...", "verify":"...", "original":"backup or prior values"}',
+        "update": 'Patch add fields or active persistence: [{"resource":"pkgbuild:owner/repo","profile":"laptop","package":"name"}]. Collections replace in full. Optional search: public GitHub query sent on checks (empty disables).',
+        "fix": 'Run research ID before activation. Record the applied fix. JSON: {"change":"...", "targets":["/path"], "rollback":"...", "verify":"...", "original":"backup or prior values"}',
         "resolve": 'Record a verified resolution, without changing the system. JSON: {"verification":"result"}',
     }.items():
         sub = commands.add_parser(command, help=description, description=description)
@@ -194,7 +201,7 @@ def execute(args, stream):
         if any(state != "unchanged" for state in tracker.drift({"patches": captured}).values()):
             raise tracker.Problem("Cannot confirm all inserted blocks in the installed files")
     fields = None
-    if args.command in ("add", "update", "fix", "resolve", "trial", "restore", "report"):
+    if args.command in ("add", "update", "fix", "resolve", "trial", "restore", "report", "research"):
         payload = stream.read(65537)
         if len(payload) > 65536:
             raise tracker.Problem("Input exceeds 64 KiB")
@@ -203,7 +210,8 @@ def execute(args, stream):
             raise tracker.Problem("Expected a JSON object")
     with tracker.registry() as data:
         if args.command == "list":
-            return [{k: e[k] for k in ("id", "title", "stage")} for e in data["entries"]
+            return [dict(id=e["id"], title=e["title"], stage=e["stage"],
+                         researchStatus=e.get("research", {}).get("outcome", "unsearched")) for e in data["entries"]
                     if not args.active or e["stage"] == "active"]
         if args.command == "review":
             return list(review(data))
@@ -213,6 +221,9 @@ def execute(args, stream):
             if not entry:
                 raise tracker.Problem("missing")
         if args.command == "show":
+            return details(data, entry)
+        if args.command == "research":
+            tracker.research(entry, fields)
             return details(data, entry)
         if args.command in ("trial", "restore", "report"):
             if not isinstance(fields.get("note"), str):
@@ -233,5 +244,8 @@ if __name__ == "__main__":
         if isinstance(result, dict) and result.get("error") and sys.argv[1] == "check":
             sys.exit(1)
     except (tracker.Problem, ValueError, OSError, KeyError, TypeError, subprocess.SubprocessError) as exc:
-        print(json.dumps({"error": str(exc)}), file=sys.stderr)
+        error = {"error": str(exc)}
+        if str(exc) in ("researchRequired", "badResearch"):
+            error["hint"] = "Use workarounds research --help. Record a search summary and classify all matches before activation."
+        print(json.dumps(error), file=sys.stderr)
         sys.exit(1)
