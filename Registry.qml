@@ -16,6 +16,10 @@ FocusScope {
   property var original: null
   property string pristine: ""
   property var opened: []
+  property string lastRow: ""
+  property bool archived: false
+  property bool investigateAfterSave: false
+  property real listScroll: 0
   readonly property var entries: root.tracker.snapshot.entries
   readonly property var threads: root.tracker.snapshot.threads
   readonly property var entry: entries.find(e => e.id === currentId) || null
@@ -28,13 +32,20 @@ FocusScope {
   function statusOf(e) { return root.tracker.status[e.id] || "" }
   // Updates, fixes that may be removable and changed fix files come first.
   function attention(e) {
-    return e.changes.length > 0 || (e.stage === "active" && ["ready", "modified"].includes(statusOf(e)))
+    return e.changes.length > 0 || ["ready", "modified", "unchecked"].includes(statusOf(e))
   }
-  function rank(e) { return attention(e) ? 0 : ["active", "investigating", "resolved"].indexOf(e.stage) + 1 }
-  function sorted(list) { return list.slice().sort((a, b) => rank(a) - rank(b) || list.indexOf(a) - list.indexOf(b)) }
+  function matches(e, query) {
+    if (!query) return true
+    return [e.title, e.notes, e.fix.change, ...e.fix.targets, ...e.links,
+            ...Object.keys(e.packages), ...e.links.map(ref => threads[ref]?.title || "")]
+      .some(value => value.toLowerCase().includes(query))
+  }
   function summary(e) {
-    if (!attention(e)) return strings.t("stage." + e.stage)
     const status = statusOf(e)
+    if (status === "ready" && e.stage === "active") return strings.t("removal")
+    if (status === "modified" || status === "unchecked") return strings.t("reviewChanges")
+    if (!attention(e) && !status) return strings.t("stage." + e.stage)
+    if (!attention(e) && status === "waiting") return strings.t("waiting")
     return strings.t("status." + (["", "waiting"].includes(status) ? "updated" : status))
   }
   function date(seconds) {
@@ -46,22 +57,35 @@ FocusScope {
 
   function show(id) {
     if (form) return
+    search.text = ""
+    search.shown = false
+    archived = false
+    lastRow = ""
+    listScroll = 0
     navigate(entries.some(e => e.id === id) ? id : "")
   }
   function navigate(id) {
+    if (!form && !entry && id) {
+      lastRow = id
+      listScroll = scroll.contentY
+    }
     form = ""
     currentId = id
-    opened = []
+    opened = entry && ["modified", "unchecked"].includes(statusOf(entry)) ? ["fix"] : []
     root.tracker.error = ""
     root.tracker.feedback = ""
-    scroll.contentY = 0
+    scroll.contentY = id ? 0 : listScroll
     Qt.callLater(settle)
   }
   // Nothing is selected when a problem opens, so a repeated Enter can't start an agent.
   function settle() {
     if (form) return
     if (entry) idle.forceActiveFocus()
-    else focusFirst()
+    else {
+      const selected = lastRow && chain().find(item => item.recordId === lastRow)
+      if (selected) selected.forceActiveFocus()
+      else focusFirst()
+    }
   }
   function focusFirst() {
     const first = chain().find(item => within(item, body)) || idle
@@ -70,7 +94,17 @@ FocusScope {
   function back() {
     if (form) leaveForm(false)
     else if (entry) navigate("")
+    else if (search.shown) {
+      search.text = ""
+      search.shown = false
+      Qt.callLater(focusFirst)
+    }
     else dismiss()
+  }
+  function findProblem() {
+    search.shown = true
+    search.forceActiveFocus()
+    search.selectAll()
   }
   function leave() {
     if (form) leaveForm(true)
@@ -98,6 +132,7 @@ FocusScope {
          change: change.value, targets: targets.value, rollback: rollback.value, verify: verify.value}
   }
   function start(kind) {
+    investigateAfterSave = false
     const e = entry
     original = e
     if (kind === "resolve") {
@@ -122,7 +157,9 @@ FocusScope {
     if (kind === "resolve") verification.focusField()
     else titleField.forceActiveFocus()
   }
-  function save() {
+  function save(investigate = false) {
+    if (root.tracker.busy) return
+    investigateAfterSave = investigate
     if (form === "resolve") {
       send("resolve", values())
       return
@@ -199,6 +236,7 @@ FocusScope {
   property int place: -1
   onFocusedChanged: {
     reveal(focused)
+    if (focused?.recordId) lastRow = focused.recordId
     const at = chain().indexOf(focused)
     if (at >= 0 || focused === idle) place = at
   }
@@ -206,17 +244,30 @@ FocusScope {
   function restore() {
     if (form || confirm.opened || place < 0) return
     const all = chain()
-    if (all.length && !all.includes(root.Window.activeFocusItem)) all[Math.min(place, all.length - 1)].forceActiveFocus()
+    if (all.length && !all.includes(root.Window.activeFocusItem))
+      (all.find(item => item.recordId === lastRow) || all[Math.min(place, all.length - 1)]).forceActiveFocus()
   }
 
   Connections {
     target: root.tracker
-    function onSaved(id) { if (root.form) root.navigate(id) }
+    function onSaved(id) {
+      if (!root.form) return
+      const launch = root.investigateAfterSave
+      root.navigate(id)
+      if (launch) root.askAgent("investigate")
+    }
     function onSnapshotChanged() { Qt.callLater(root.restore) }
   }
   Keys.onPressed: event => {
     if (event.key === Qt.Key_Escape) back()
+    else if (form && event.modifiers & Qt.ControlModifier && [Qt.Key_Return, Qt.Key_Enter].includes(event.key)) save()
+    else if (search.activeFocus && event.key === Qt.Key_Down) focusFirst()
+    else if (search.activeFocus) return
     else if (form || event.modifiers & (Qt.ControlModifier | Qt.AltModifier | Qt.MetaModifier)) return
+    else if (!entry && event.text === "/") findProblem()
+    else if (!entry && event.text === "n") start("edit")
+    else if (entry && event.text === "e") start("edit")
+    else if (event.text === "r" && !tracker.checking) tracker.run({action: "check"})
     else if (event.key === Qt.Key_Down || event.text === "j") move(0, 1)
     else if (event.key === Qt.Key_Up || event.text === "k") move(0, -1)
     else {
@@ -309,6 +360,12 @@ FocusScope {
       textFormat: TextEdit.PlainText
       wrapMode: TextEdit.Wrap
       activeFocusOnTab: true
+      Keys.onPressed: event => {
+        if (event.modifiers & Qt.ControlModifier && [Qt.Key_Return, Qt.Key_Enter].includes(event.key)) {
+          event.accepted = true
+          root.save()
+        }
+      }
       Keys.onTabPressed: nextItemInFocusChain(true).forceActiveFocus()
       Keys.onBacktabPressed: nextItemInFocusChain(false).forceActiveFocus()
       font.family: Style.font.family
@@ -333,6 +390,7 @@ FocusScope {
   component Row: Rectangle {
     id: tile
     required property var modelData
+    readonly property string recordId: modelData.id
     readonly property bool urgent: root.attention(modelData)
     Layout.fillWidth: true
     implicitHeight: line.implicitHeight + Style.space(18)
@@ -350,7 +408,7 @@ FocusScope {
         text: tile.modelData.title
         font.pixelSize: Style.font.body
         color: tile.modelData.stage === "resolved" ? root.dim : Commons.Color.popups.text
-        wrapMode: Text.NoWrap
+        maximumLineCount: 2
         elide: Text.ElideRight
       }
       Caption {
@@ -391,9 +449,17 @@ FocusScope {
         font.bold: true
       }
       IconAction {
+        visible: !root.form && !root.entry && root.entries.length > 0
+        iconText: "\u{F0349}"
+        selected: search.shown
+        tooltipText: strings.t("search")
+        onClicked: search.shown ? root.back() : root.findProblem()
+      }
+      IconAction {
         visible: !root.form && root.entries.length > 0
         iconText: "\u{F0450}"
-        iconSpinning: root.tracker.busy
+        enabled: !root.tracker.checking
+        iconSpinning: root.tracker.checking
         tooltipText: strings.t("check")
         onClicked: root.tracker.run({action: "check"})
       }
@@ -417,6 +483,13 @@ FocusScope {
         onClicked: root.toggle("menu")
       }
       Action {
+        visible: root.form === "edit" && !root.original && !fields.fixed
+        enabled: !root.tracker.busy
+        text: strings.t("saveInvestigate")
+        tooltipText: strings.t("investigateTip")
+        onClicked: root.save(true)
+      }
+      Action {
         visible: !!root.form
         enabled: !root.tracker.busy
         opacity: enabled ? 1 : 0.5
@@ -425,10 +498,29 @@ FocusScope {
         onClicked: root.save()
       }
     }
-    RowLayout {
+    TextField {
+      id: search
+      property bool shown: false
+      visible: !root.form && !root.entry && shown
+      Layout.fillWidth: true
+      placeholderText: strings.t("search")
+      onTextChanged: {
+        root.archived = !!text.trim()
+        scroll.contentY = 0
+      }
+      onAccepted: if (list.filtered.length) root.navigate(list.filtered[0].id)
+    }
+    Flow {
       visible: !root.form && !!root.entry && root.opened.includes("menu")
+      Layout.fillWidth: true
+      layoutDirection: Qt.RightToLeft
       spacing: Style.space(4)
-      Item { Layout.fillWidth: true }
+      Action {
+        visible: root.entry?.stage === "investigating"
+        text: strings.t("adopt")
+        tooltipText: strings.t("adoptTip")
+        onClicked: root.askAgent("adopt")
+      }
       Action {
         text: strings.t(root.entry?.stage === "resolved" ? "reopen" : "resolve")
         onClicked: root.entry.stage === "resolved" ? root.send("reopen") : root.start("resolve")
@@ -483,31 +575,55 @@ FocusScope {
         ColumnLayout {
           id: list
           visible: !root.entry && !root.form
-          readonly property var resolved: root.entries.filter(e => e.stage === "resolved")
+          readonly property string query: search.text.trim().toLowerCase()
+          readonly property var matching: root.entries.filter(e => root.matches(e, query))
+          readonly property var resolved: matching.filter(e => e.stage === "resolved")
+          readonly property var groups: [
+            {name: "attention", rows: matching.filter(e => e.stage !== "resolved" && root.attention(e))},
+            {name: "active", rows: matching.filter(e => e.stage === "active" && !root.attention(e))},
+            {name: "stage.investigating", rows: matching.filter(e => e.stage === "investigating" && !root.attention(e))}
+          ]
+          readonly property var filtered: groups.reduce((rows, group) => rows.concat(group.rows), []).concat(resolved)
           Layout.fillWidth: true
           spacing: Style.space(6)
           Caption {
-            visible: !root.entries.length
+            visible: !list.matching.length
             Layout.topMargin: Style.space(12)
             Layout.bottomMargin: Style.space(12)
             horizontalAlignment: Text.AlignHCenter
-            text: strings.t("empty")
+            text: strings.t(list.query ? "noMatch" : "empty")
           }
           Repeater {
-            model: root.sorted(root.entries.filter(e => e.stage !== "resolved"))
-            delegate: Row {}
+            model: list.groups
+            delegate: ColumnLayout {
+              id: group
+              required property var modelData
+              visible: modelData.rows.length > 0
+              Layout.fillWidth: true
+              spacing: Style.space(5)
+              Caption {
+                Layout.topMargin: Style.space(5)
+                text: strings.t(group.modelData.name)
+                color: group.modelData.name === "attention" ? Commons.Color.accent : root.dim
+                font.bold: true
+              }
+              Repeater {
+                model: group.modelData.rows
+                delegate: Row {}
+              }
+            }
           }
           Action {
             visible: list.resolved.length > 0
             foreground: root.dim
             fontSize: Style.font.caption
             text: strings.t("resolvedCount").arg(Commons.I18n.formatNumber(list.resolved.length))
-            iconText: root.opened.includes("resolved") ? "\u{F0140}" : Commons.I18n.rightToLeft ? "\u{F0141}" : "\u{F0142}"
+            iconText: root.archived ? "\u{F0140}" : Commons.I18n.rightToLeft ? "\u{F0141}" : "\u{F0142}"
             iconSize: Style.font.bodySmall
-            onClicked: root.toggle("resolved")
+            onClicked: root.archived = !root.archived
           }
           Repeater {
-            model: root.opened.includes("resolved") ? list.resolved : []
+            model: root.archived ? list.resolved : []
             delegate: Row {}
           }
         }
@@ -520,6 +636,20 @@ FocusScope {
           readonly property var record: root.entry || ({id: "", title: "", notes: "", stage: "investigating",
             changes: [], links: [], packages: {}, ready: [], fix: {change: "", targets: []}})
           readonly property string status: root.statusOf(record)
+          readonly property var actions: {
+            if (record.stage === "resolved") return ["recurrence"]
+            if (status === "merged" && !Object.values(record.packages).some(v => !!v))
+              return ["release", record.stage === "active" ? "reviewFix" : "investigate"]
+            if (record.stage === "active")
+              return status === "ready" ? ["removal", "reviewFix"] : ["reviewFix", "removal"]
+            return ["investigate", "implement"]
+          }
+          readonly property var files: root.tracker.drift[record.id] || ({})
+          readonly property var suggestions: record.links.reduce((items, ref) => {
+            for (const pr of root.threads[ref]?.related || [])
+              if (!record.links.includes(pr) && !items.includes(pr)) items.push(pr)
+            return items
+          }, [])
           readonly property var history: (record.history || []).filter(h => h.fix?.change || h.resolution)
           Label {
             color: root.attention(detail.record) ? Commons.Color.accent : root.dim
@@ -542,7 +672,8 @@ FocusScope {
               model: detail.record.changes
               delegate: Label {
                 required property var modelData
-                text: strings.t("transition").arg(modelData.subject).arg(strings.t(modelData.state))
+                text: strings.t("transition").arg(modelData.subject).arg(strings.t(
+                  ["missing", "unavailable", "modified"].includes(modelData.state) ? "file." + modelData.state : modelData.state))
               }
             }
           }
@@ -580,11 +711,11 @@ FocusScope {
             Layout.bottomMargin: Style.space(4)
             spacing: Style.space(8)
             Repeater {
-              model: detail.record.stage === "active" ? (detail.status === "ready" ? ["removal", "reviewFix"] : ["reviewFix", "removal"])
-                : detail.record.stage === "resolved" ? ["recurrence"] : ["investigate", "implement"]
+              model: detail.actions
               delegate: Action {
                 required property string modelData
-                bordered: true
+                required property int index
+                bordered: index === 0
                 iconText: "\u{F06A9}"
                 iconSize: Style.font.body
                 text: strings.t(modelData === "investigate" && detail.record.notes ? "investigateMore" : modelData)
@@ -596,7 +727,10 @@ FocusScope {
           Section {
             name: "fix"
             visible: !!detail.record.fix.change
-            note: detail.record.fix.appliedAt ? root.date(detail.record.fix.appliedAt) : ""
+            note: Object.keys(detail.files).length
+              ? strings.t("intact").arg(Commons.I18n.formatNumber(Object.values(detail.files).filter(s => s === "unchanged").length))
+                    .arg(Commons.I18n.formatNumber(detail.record.fix.targets.length))
+              : detail.record.fix.appliedAt ? root.date(detail.record.fix.appliedAt) : ""
             Repeater {
               model: ["change", "targets", "original", "rollback", "verify"].filter(key => String(detail.record.fix[key] || "") !== "")
               delegate: ColumnLayout {
@@ -605,7 +739,39 @@ FocusScope {
                 Layout.fillWidth: true
                 spacing: 0
                 Caption { text: strings.t(part.modelData) }
-                Label { text: part.modelData === "targets" ? detail.record.fix.targets.join("\n") : detail.record.fix[part.modelData] || "" }
+                Label {
+                  visible: part.modelData !== "targets"
+                  text: visible ? detail.record.fix[part.modelData] || "" : ""
+                }
+                Repeater {
+                  model: part.modelData === "targets" ? detail.record.fix.targets : []
+                  delegate: ColumnLayout {
+                    required property string modelData
+                    readonly property string health: detail.files[modelData] || ""
+                    readonly property string commit: detail.record.fix.patches?.[modelData]?.commit || ""
+                    Layout.fillWidth: true
+                    spacing: 0
+                    Label { text: parent.modelData }
+                    Caption {
+                      visible: !!parent.health || !!parent.commit
+                      color: parent.health && parent.health !== "unchanged" ? Commons.Color.urgent : root.dim
+                      text: [parent.commit.slice(0, 9), parent.health ? strings.t("file." + parent.health) : ""].filter(Boolean).join("  ")
+                    }
+                  }
+                }
+              }
+            }
+          }
+          Repeater {
+            model: detail.record.stage !== "resolved" ? detail.suggestions : []
+            delegate: RowLayout {
+              id: suggestion
+              required property string modelData
+              Layout.fillWidth: true
+              Caption { text: strings.t("suggestion").arg(suggestion.modelData) }
+              Action {
+                text: strings.t("track")
+                onClicked: root.send("link", {ref: suggestion.modelData})
               }
             }
           }
@@ -624,6 +790,8 @@ FocusScope {
                 readonly property var thread: root.threads[modelData] || ({})
                 readonly property bool known: !!thread.kind && !root.tracker.snapshot.failed.includes(modelData)
                 readonly property bool followed: thread.subscription === "SUBSCRIBED"
+                readonly property string stateKey: thread.state !== "CLOSED" ? thread.state || "unavailable"
+                  : thread.kind === "PullRequest" ? "unmerged" : thread.reason || "CLOSED"
                 Layout.fillWidth: true
                 ColumnLayout {
                   Layout.fillWidth: true
@@ -645,8 +813,8 @@ FocusScope {
                   }
                   Caption {
                     text: threadRow.known && threadRow.thread.updatedAt
-                      ? strings.t("threadLine").arg(threadRow.modelData).arg(strings.t(threadRow.thread.state)).arg(root.date(threadRow.thread.updatedAt))
-                      : strings.t("statusLine").arg(threadRow.modelData).arg(strings.t(threadRow.known ? threadRow.thread.state : "unavailable"))
+                      ? strings.t("threadLine").arg(threadRow.modelData).arg(strings.t(threadRow.stateKey)).arg(root.date(threadRow.thread.updatedAt))
+                      : strings.t("statusLine").arg(threadRow.modelData).arg(strings.t(threadRow.known ? threadRow.stateKey : "unavailable"))
                   }
                 }
                 IconAction {
@@ -762,7 +930,22 @@ FocusScope {
       visible: !root.form && !root.entry && root.entries.length > 0
       spacing: Style.space(6)
       Caption {
-        text: root.tracker.snapshot.lastCheck ? strings.t("checked").arg(root.date(root.tracker.snapshot.lastCheck)) : strings.t("notChecked")
+        id: lastCheck
+        readonly property real checkedAt: root.tracker.snapshot.lastCheck || 0
+        property real now: Date.now()
+        readonly property int minutes: Math.max(0, Math.floor((now / 1000 - checkedAt) / 60))
+        onCheckedAtChanged: now = Date.now()
+        onVisibleChanged: if (visible) now = Date.now()
+        Timer {
+          interval: 60000
+          running: lastCheck.visible && !!root.Window.window?.visible && lastCheck.minutes < 1440
+          repeat: true
+          onTriggered: lastCheck.now = Date.now()
+        }
+        text: !checkedAt ? strings.t("notChecked") : minutes < 1 ? strings.t("justNow")
+          : minutes < 60 ? strings.t("minutesAgo").arg(Commons.I18n.formatNumber(minutes))
+          : minutes < 1440 ? strings.t("hoursAgo").arg(Commons.I18n.formatNumber(Math.floor(minutes / 60)))
+          : strings.t("checked").arg(root.date(checkedAt))
       }
       Action {
         visible: root.entries.some(e => e.stage === "active")

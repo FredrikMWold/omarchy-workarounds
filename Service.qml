@@ -12,7 +12,11 @@ Item {
   readonly property string stateDir: (Quickshell.env("XDG_STATE_HOME") || Quickshell.env("HOME") + "/.local/state")
                                     + "/omarchy/workarounds"
   property var status: ({})
+  property var drift: ({})
   property var queue: []
+  readonly property bool checking: poll.running
+  property bool checkAgain: false
+  readonly property string backend: decodeURIComponent(String(Qt.resolvedUrl("tracker.py")).replace(/^file:\/\//, ""))
   // Rereading local files is instant and frequent, so it never shows as work.
   readonly property bool busy: (worker.running && worker.action !== "snapshot") || queue.some(r => r.action !== "snapshot")
   readonly property bool tracking: snapshot.entries.some(e => e.stage !== "resolved")
@@ -21,6 +25,18 @@ Item {
   signal saved(string key)
 
   function run(request) {
+    if (request.action === "check" || request.action === "load") {
+      if (poll.running) {
+        if (request.action === "check") checkAgain = true
+        return
+      }
+      if (request.action === "check") error = ""
+      poll.payload = JSON.stringify({action: request.action, summaryOnly: true})
+      poll.result = ""
+      poll.stdinEnabled = true
+      poll.running = true
+      return
+    }
     if (request.action !== "snapshot") {
       error = ""
       feedback = ""
@@ -42,20 +58,21 @@ Item {
     queue = queue.slice(1)
     run(request)
   }
-  function notify() {
-    const updated = snapshot.entries.filter(e => e.changes.some(c => c.at === snapshot.lastAttempt))
+  function notify(ids) {
+    const updated = snapshot.entries.filter(e => ids.includes(e.id) && e.changes.length)
     if (!updated.length) return
     const one = updated.length === 1 ? updated[0] : null
     Quickshell.execDetached(["omarchy-notification-send", "--app-name", strings.t("title"),
       // A leading dash would be read as one of the command's options.
-      one && one.title.replace(/^[-\s]+/, "") || strings.t("title"),
-      one ? strings.t("status." + (status[one.id] || "updated"))
+      one && one.title.replace(/[<>&\x00-\x1f]/g, " ").replace(/^[-\s]+/, "") || strings.t("title"),
+      one ? strings.t("status." + (["", "waiting"].includes(status[one.id] || "") ? "updated" : status[one.id]))
         : strings.tn("notification", updated.length).arg(Commons.I18n.formatNumber(updated.length)),
       "--exec", "omarchy-shell", "shell", "summon", "fredrik.workarounds", JSON.stringify(one ? {id: one.id} : {})])
   }
 
   Component.onCompleted: {
     launcherInstall.running = true
+    run({action: "snapshot"})
     run({action: "load"})
   }
 
@@ -107,17 +124,43 @@ Item {
     onTriggered: root.run({action: "load"})
   }
 
-  Process {
-    id: worker
-    property string action
+  component Backend: Process {
+    id: process
     property string payload
     property string result
-    command: ["/usr/bin/python3", "-B", decodeURIComponent(String(Qt.resolvedUrl("tracker.py")).replace(/^file:\/\//, ""))]
+    command: ["/usr/bin/python3", "-B", root.backend]
     onStarted: {
       write(payload)
       stdinEnabled = false
     }
-    stdout: StdioCollector { waitForEnd: true; onStreamFinished: worker.result = text }
+    stdout: StdioCollector { waitForEnd: true; onStreamFinished: process.result = text }
+  }
+
+  Backend {
+    id: poll
+    onExited: function(code) {
+      let updated = []
+      try {
+        const reply = JSON.parse(result)
+        if (reply.error) root.error = reply.error
+        else updated = reply.updated || []
+      } catch (err) {
+        root.error = "localError"
+      }
+      // A local edit may have completed since the poll started. Only publish
+      // snapshots from the ordered local worker.
+      if (updated.length) root.run({action: "snapshot", updated: updated})
+      else syncRegistry.restart()
+      if (root.checkAgain) {
+        root.checkAgain = false
+        Qt.callLater(() => root.run({action: "check"}))
+      }
+    }
+  }
+
+  Backend {
+    id: worker
+    property string action
     onExited: function(code) {
       try {
         const reply = JSON.parse(result)
@@ -127,10 +170,16 @@ Item {
         }
         // Replacing equal data would rebuild the open panel for nothing.
         if (JSON.stringify(reply.status) !== JSON.stringify(root.status)) root.status = reply.status
+        if (JSON.stringify(reply.drift) !== JSON.stringify(root.drift)) root.drift = reply.drift
         if (JSON.stringify(reply.data) !== JSON.stringify(root.snapshot)) root.snapshot = reply.data
         if (reply.selected) root.saved(reply.selected)
         if (action === "copy") root.feedback = "copied"
-        if (reply.changes > 0) root.notify()
+        if (action === "snapshot") {
+          const updated = JSON.parse(payload).updated
+          if (updated?.length) root.notify(updated)
+        }
+        if (["save", "link", "reopen"].includes(action) && root.snapshot.daily)
+          root.run({action: "check"})
       } catch (err) {
         root.error = "localError"
       } finally {

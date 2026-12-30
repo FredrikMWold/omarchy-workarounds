@@ -16,6 +16,8 @@ import tempfile
 import time
 import uuid
 
+import patches
+
 
 STATE = Path(os.getenv("XDG_STATE_HOME") or Path.home() / ".local/state") / "omarchy/workarounds"
 REPO = r"([A-Za-z0-9][A-Za-z0-9-]{0,38})/([A-Za-z0-9_.-]{1,100})"
@@ -87,6 +89,8 @@ def edit(data, request):
         raise Problem("limit")
     stage = request["stage"]
     previous = entry.get("fix", {})
+    if entry.get("stage") == "active" and stage == "investigating":
+        raise Problem("unverified")
     reopening = entry.get("stage") == "resolved" and stage != "resolved"
     if reopening or (previous.get("change") and not fix["change"]):
         archived = {"fix": previous, "stage": entry["stage"]}
@@ -95,8 +99,9 @@ def edit(data, request):
         entry.setdefault("history", []).append(archived)
     elif previous.get("change"):
         fix = {**previous, **fix}
-        if fix.get("checksums"):
-            fix["checksums"] = {k: v for k, v in fix["checksums"].items() if k in fix["targets"]}
+        for field in ("checksums", "patches"):
+            if field in fix:
+                fix[field] = {k: v for k, v in fix[field].items() if k in fix["targets"]}
     if stage == "active" and entry.get("stage") != "active":
         fix["appliedAt"] = int(time.time())
     if stage == "resolved" and entry.get("stage") != "resolved":
@@ -136,6 +141,8 @@ def handoff(data, entry):
             lines += ["Original values or backups:", fix["original"]]
         for path, digest in fix.get("checksums", {}).items():
             lines.append(f"SHA-256 after application: {path}: {digest}")
+        for path, patch in fix.get("patches", {}).items():
+            lines.append(f"{path}: {patch['commit']} (before: {patch['parent']})")
     else:
         lines.append("No local fix recorded.")
     return "\n".join(lines)
@@ -172,7 +179,8 @@ def fetch(refs):
         owner, repo, number = re.fullmatch(REPO + "#" + NUMBER, reference(ref)).groups()
         fields.append(f'r{i}:repository(owner:"{owner}",name:"{repo}"){{'
                       f'item:issueOrPullRequest(number:{number}){{__typename '
-                      '...on Issue{id state title updatedAt viewerSubscription} '
+                      '...on Issue{id state stateReason title updatedAt viewerSubscription '
+                      'closedByPullRequestsReferences(first:5){nodes{number repository{nameWithOwner}}}} '
                       '...on PullRequest{id state title updatedAt viewerSubscription}}}')
     response = graphql("query{" + " ".join(fields) + "}")
     found = {}
@@ -186,6 +194,18 @@ def fetch(refs):
         found[ref] = {"id": item["id"], "kind": item["__typename"], "state": item["state"],
                       "subscription": item["viewerSubscription"], "title": plain(item.get("title")),
                       "updatedAt": timestamp(item.get("updatedAt"))}
+        if item.get("stateReason") in ("NOT_PLANNED", "DUPLICATE", "COMPLETED"):
+            found[ref]["reason"] = item["stateReason"]
+        related = []
+        for pr in ((item.get("closedByPullRequestsReferences") or {}).get("nodes") or [])[:5]:
+            repo = (pr.get("repository") or {}).get("nameWithOwner") if pr else None
+            if repo and len(repo) <= 140:
+                try:
+                    related.append(reference(f"{repo}#{pr.get('number')}"))
+                except Problem:
+                    continue
+        if related:
+            found[ref]["related"] = related
     return found
 
 
@@ -202,10 +222,9 @@ def timestamp(value):
         return 0
 
 
-def subscribe(data, request):
-    entry = next((e for e in data["entries"] if e["id"] == request["id"]), None)
-    refs = [reference(request["ref"])] if request.get("ref") else entry and entry["links"]
-    if not entry or not refs or not all(ref in entry["links"] for ref in refs):
+def subscribe(entry, request):
+    refs = [reference(request["ref"])] if request.get("ref") else entry["links"]
+    if not refs or not all(ref in entry["links"] for ref in refs):
         raise Problem("missing")
     items = fetch(refs)
     if len(items) != len(refs):
@@ -225,8 +244,9 @@ def subscribe(data, request):
         for name in variables:
             if ((response.get(name) or {}).get("subscribable") or {}).get("viewerSubscription") != target:
                 raise Problem("subscriptionError")
-    for ref, item in items.items():
-        data["threads"].setdefault(ref, item)["subscription"] = target
+    for item in items.values():
+        item["subscription"] = target
+    return items
 
 
 def installed_versions(names):
@@ -246,22 +266,31 @@ def reached(version, target):
     return int(subprocess.check_output(["vercmp", version, target], timeout=3)) >= 0
 
 
-def checksum(name):
+def file_contents(name, limit=16 * 1024 * 1024):
     path = Path(name).expanduser()
     if not path.is_absolute():
         raise Problem("Only absolute file targets can be hashed")
     with open(path, "rb", opener=lambda p, flags: os.open(p, flags | os.O_NOFOLLOW | os.O_NONBLOCK)) as file:
         info = os.fstat(file.fileno())
-        if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024 * 1024:
-            raise Problem("Hash only regular files up to 16 MiB")
-        return hashlib.file_digest(file, "sha256").hexdigest()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise Problem("Expected a small regular file")
+        content = file.read(limit + 1)
+        if len(content) > limit:
+            raise Problem("File too large")
+        return content
+
+
+def checksum(name):
+    return hashlib.sha256(file_contents(name)).hexdigest()
 
 
 def drift(fix):
     result = {}
-    for path, expected in fix.get("checksums", {}).items():
+    for path, expected in {**fix.get("checksums", {}), **fix.get("patches", {})}.items():
         try:
-            result[path] = "unchanged" if checksum(path) == expected else "modified"
+            intact = (patches.present(file_contents(path, 1024 * 1024), expected)
+                      if isinstance(expected, dict) else checksum(path) == expected)
+            result[path] = "unchanged" if intact else "modified"
         except FileNotFoundError:
             result[path] = "missing"
         except (OSError, Problem):
@@ -269,12 +298,14 @@ def drift(fix):
     return result
 
 
-def status(data, entry):
+def status(data, entry, files):
     """The one thing worth knowing about a record. A lead, not proof that a fix can go."""
     if entry["stage"] == "resolved":
         return ""
-    if entry["stage"] == "active" and {"modified", "missing"} & set(drift(entry["fix"]).values()):
+    if {"modified", "missing"} & set(files.values()):
         return "modified"
+    if "unavailable" in files.values():
+        return "unchecked"
     targets = [name for name, target in entry["packages"].items() if target]
     if targets and len(entry["ready"]) == len(targets):
         return "ready"
@@ -282,18 +313,27 @@ def status(data, entry):
               if ref in data["threads"] and ref not in data["failed"]}
     if "MERGED" in states:
         return "merged"
-    if states == {"CLOSED"}:
+    if entry["links"] and all(ref in data["failed"] or ref not in data["threads"] for ref in entry["links"]):
+        return "unknown"
+    if states == {"CLOSED"} and all(ref in data["threads"] and ref not in data["failed"] for ref in entry["links"]):
         return "closed"
     return "waiting" if entry["links"] or targets else ""
 
 
-def refresh(data):
+def watch_set(data):
+    return [(e["id"], e["links"], e["packages"], e["fix"]) for e in data["entries"] if e["stage"] != "resolved"]
+
+
+def collect(data):
     active = [e for e in data["entries"] if e["stage"] != "resolved"]
     refs = sorted({ref for e in active for ref in e["links"]})
-    names = {name for e in data["entries"] for name in e["packages"]}
+    names = {name for e in active for name in e["packages"]}
     if any(not re.fullmatch(PACKAGE, name) for name in names):
         raise Problem("badPackage")
     versions = installed_versions(names)
+    targets = {(n, t) for e in active for n, t in e["packages"].items() if t}
+    ready = {f"{name}>={target}" for name, target in targets if reached(versions.get(name), target)}
+    files = {e["id"]: drift(e["fix"]) for e in active if e["stage"] == "active"}
     found = {}
     error = ""
     for start in range(0, len(refs), 40):
@@ -304,6 +344,11 @@ def refresh(data):
             break
     if len(found) < len(refs):
         error = error or "missingThread"
+    return versions, ready, files, found, sorted(set(refs) - found.keys()), error
+
+
+def apply_check(data, result):
+    versions, thresholds, files, found, failed, error = result
     events = []
     for entry in data["entries"]:
         if entry["stage"] == "resolved":
@@ -313,18 +358,28 @@ def refresh(data):
             previous = data["threads"].get(ref)
             fresh = found.get(ref)
             if previous and fresh and previous["state"] != fresh["state"]:
-                events.append((entry, ref, fresh["state"]))
+                state = fresh["state"]
+                if state == "CLOSED":
+                    state = "unmerged" if fresh["kind"] == "PullRequest" else fresh.get("reason", state)
+                events.append((entry, ref, state))
         ready = []
         for name, target in entry["packages"].items():
-            if reached(versions.get(name), target):
+            if f"{name}>={target}" in thresholds:
                 threshold = f"{name}>={target}"
                 ready.append(threshold)
                 if threshold not in entry.get("ready", []):
                     events.append((entry, threshold, "installed"))
         entry["ready"] = ready
+        for path, state in files.get(entry["id"], {}).items():
+            if state != "unchanged" and entry.get("lastDrift", {}).get(path) != state:
+                events.append((entry, path, state))
+        if files.get(entry["id"]):
+            entry["lastDrift"] = files[entry["id"]]
+        else:
+            entry.pop("lastDrift", None)
     data["threads"].update(found)
     data["versions"] = versions
-    data["failed"] = sorted(set(refs) - found.keys())
+    data["failed"] = failed
     now = int(time.time())
     for entry, subject, state in events:
         entry["changes"] = ([{"subject": subject, "state": state, "at": now}] + entry["changes"])[:30]
@@ -332,19 +387,50 @@ def refresh(data):
     data["error"] = error
     if not error:
         data["lastCheck"] = now
-    return len(events)
+    return [entry["id"] for entry, _, _ in events]
+
+
+@contextmanager
+def network_lock():
+    os.umask(0o077)
+    STATE.mkdir(parents=True, exist_ok=True, mode=0o700)
+    with (STATE / "check.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def check(force=True):
+    # Serialize polls, not edits. Merge observations into the latest records,
+    # discarding results for a watch set changed during the network request.
+    with network_lock():
+        for _ in range(2):
+            with registry() as before:
+                delay = 3600 if before.get("error") else 86400
+                if not force and (not before["daily"] or not watch_set(before)
+                                  or time.time() - before.get("lastAttempt", 0) < delay):
+                    return before, []
+            result = collect(before)
+            with registry() as current:
+                if watch_set(current) == watch_set(before):
+                    return current, apply_check(current, result)
+    raise Problem("stale")
 
 
 def dispatch(data, request):
     action = request["action"]
     selected = None
-    changes = 0
     if action == "save":
         if request["stage"] == "resolved" and (
                 not request.get("id") or find(data, request)["stage"] != "resolved"):
             raise Problem("unverified")
         selected = edit(data, request)
-        changes = refresh(data)
+    elif action == "link":
+        entry = find(data, request)
+        ref = reference(request["ref"])
+        if ref not in entry["links"]:
+            if len(entry["links"]) >= 20:
+                raise Problem("limit")
+            entry["links"].append(ref)
     elif action == "resolve":
         entry = find(data, request)
         verification = request["verification"].strip()
@@ -357,15 +443,12 @@ def dispatch(data, request):
         entry["resolution"]["verification"] = verification
     elif action == "reopen":
         selected = move(data, find(data, request), "investigating")
-        changes = refresh(data)
     elif action == "delete":
         entry = find(data, request)
         # An active fix is the only record of how to undo a change on this machine.
         if entry["stage"] == "active":
             raise Problem("deleteActive")
         data["entries"].remove(entry)
-    elif action == "subscribe":
-        subscribe(data, request)
     elif action == "daily":
         data["daily"] = bool(request["enabled"])
     elif action == "copy":
@@ -378,16 +461,9 @@ def dispatch(data, request):
         for entry in data["entries"]:
             if entry["id"] == request["id"]:
                 entry["changes"] = []
-    elif action == "check":
-        changes = refresh(data)
-    elif action == "load":
-        delay = 3600 if data.get("error") else 86400
-        if (data["daily"] and any(e["stage"] != "resolved" for e in data["entries"])
-                and time.time() - data.get("lastAttempt", 0) >= delay):
-            changes = refresh(data)
     elif action != "snapshot":
         raise Problem("badEntry")
-    return {"data": data, "selected": selected, "changes": changes}
+    return {"data": data, "selected": selected, "changes": 0}
 
 
 def read_cache(path):
@@ -415,6 +491,8 @@ def merge_state(records, cache):
         thresholds = {f"{name}>={target}" for name, target in entry["packages"].items() if target}
         entry["ready"] = [value for value in status.get("ready", []) if value in thresholds]
         entry["changes"] = deepcopy(status.get("changes", []))
+        if status.get("lastDrift"):
+            entry["lastDrift"] = status["lastDrift"]
     return data
 
 
@@ -425,6 +503,9 @@ def split_state(data):
     for entry in data["entries"]:
         record = entry.copy()
         cache["entries"][entry["id"]] = {key: record.pop(key, []) for key in ("ready", "changes")}
+        if record.get("lastDrift"):
+            cache["entries"][entry["id"]]["lastDrift"] = record["lastDrift"]
+        record.pop("lastDrift", None)
         records["entries"].append(record)
     return records, cache
 
@@ -461,9 +542,28 @@ def registry():
 
 
 def run(request):
-    with registry() as data:
-        result = dispatch(data, request)
-    return {**result, "status": {e["id"]: status(data, e) for e in data["entries"]}}
+    if request["action"] in ("check", "load"):
+        data, events = check(request["action"] == "check")
+        result = {"data": data, "changes": len(events), "updated": sorted(set(events))}
+        if request.get("summaryOnly"):
+            return {"updated": result["updated"]}
+    elif request["action"] == "subscribe":
+        with network_lock():
+            with registry() as before:
+                entry = find(before, request)
+            items = subscribe(entry, request)
+            with registry() as data:
+                entry = find(data, request)
+                for ref, item in items.items():
+                    if ref in entry["links"]:
+                        data["threads"].setdefault(ref, item)["subscription"] = item["subscription"]
+        result = {"data": data, "changes": 0}
+    else:
+        with registry() as data:
+            result = dispatch(data, request)
+    files = {e["id"]: drift(e["fix"]) for e in data["entries"] if e["stage"] == "active"}
+    return {**result, "drift": files,
+            "status": {e["id"]: status(data, e, files.get(e["id"], {})) for e in data["entries"]}}
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
+import fcntl
 import io
 import json
 import re
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -65,6 +67,7 @@ class TrackerTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.enterContext(patch.object(tracker, "STATE", Path(temp.name)))
+        self.original_fetch = tracker.fetch
         self.fetch = self.enterContext(patch.object(tracker, "fetch"))
         self.fetch.return_value = {"org/tool#42": {
             "id": "PR_42", "kind": "PullRequest", "state": "OPEN", "subscription": "UNSUBSCRIBED"
@@ -80,8 +83,83 @@ class TrackerTests(unittest.TestCase):
     def cli(self, *args, payload=None):
         return agent.execute(agent.parser().parse_args(args), io.StringIO(json.dumps(payload)))
 
+    def save_and_check(self):
+        key = tracker.run(self.request)["selected"]
+        return {**tracker.run({"action": "check"}), "selected": key}
+
+    def test_offline_save_and_concurrent_edit_during_refresh(self):
+        key = tracker.run(self.request)["selected"]
+        self.fetch.assert_not_called()
+        self.versions.assert_not_called()
+
+        def concurrent_edit(refs):
+            with (tracker.STATE / "lock").open() as lock:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            if refs == ["org/tool#42"]:
+                self.cli("update", key, payload={"notes": "new evidence", "links": ["other/tool#1"]})
+            return {refs[0]: self.fetch.return_value["org/tool#42"]}
+
+        self.fetch.side_effect = concurrent_edit
+        data = tracker.run({"action": "check"})["data"]
+        self.assertEqual(data["entries"][0]["notes"], "new evidence")
+        self.assertEqual(list(data["threads"]), ["other/tool#1"])
+
+    def test_track_commit_ignores_unrelated_edits_and_notifies_once_on_drift(self):
+        repo = tracker.STATE / "plugin"
+        repo.mkdir()
+
+        def git(*args):
+            return subprocess.check_output(["git", "-C", repo, "-c", "user.name=Test",
+                                            "-c", "user.email=test@example.invalid", "-c", "commit.gpgsign=false",
+                                            "-c", "core.hooksPath=/dev/null", *args], text=True).strip()
+
+        git("init", "-q")
+        panel = repo / "Panel.qml"
+        panel.write_text("top\nbottom\n")
+        git("add", ".")
+        git("commit", "-qm", "before")
+        panel.write_text("top\nmask: Region {\n  width: 10\n}\nbottom\n")
+        git("commit", "-qam", "workaround")
+        rev = git("rev-parse", "HEAD")
+        key = self.cli("add", payload={"title": "Double click"})["id"]
+        args = ("fix", key, "--commit", str(repo), rev)
+        payload = {"change": "mask", "verify": "click", "rollback": "remove mask"}
+        panel.write_text("unrelated update\n" + panel.read_text())
+        entry = self.cli(*args, payload=payload)
+        self.assertEqual(entry["drift"], {str(panel): "unchanged"})
+        self.assertNotIn("mask: Region", (tracker.STATE / "registry.json").read_text())
+        self.assertEqual(self.cli("check")["changes"], 0)
+        panel.write_text("top\nbottom\n")
+        with self.assertRaises(tracker.Problem):
+            self.cli(*args, payload=payload)
+        result = tracker.run({"action": "check"})
+        self.assertEqual(result["updated"], [key])
+        self.assertEqual(result["status"][key], "modified")
+        self.assertEqual(self.cli("check")["changes"], 0)
+        self.assertNotIn("lastDrift", (tracker.STATE / "registry.json").read_text())
+        panel.unlink()
+        self.assertEqual(self.cli("show", key)["drift"][str(panel)], "missing")
+        self.assertEqual(self.cli("check")["changes"], 1)
+
+    def test_related_pr_is_opt_in_and_closed_unmerged_is_not_a_fix(self):
+        key = tracker.run(self.request)["selected"]
+        item = {"id": "I_1", "__typename": "Issue", "state": "OPEN", "viewerSubscription": "UNSUBSCRIBED",
+                "closedByPullRequestsReferences": {"nodes": [
+                    {"number": 9, "repository": {"nameWithOwner": "org/other"}},
+                    {"number": 12, "repository": {"nameWithOwner": "not/a/repo"}}]}}
+        with patch.object(tracker, "graphql", return_value={"r0": {"item": item}}):
+            self.fetch.side_effect = self.original_fetch
+            data = tracker.run({"action": "check"})["data"]
+        self.assertEqual(data["threads"]["org/tool#42"]["related"], ["org/other#9"])
+        self.assertEqual(data["entries"][0]["links"], ["org/tool#42"])
+        tracker.run({"action": "link", "id": key, "ref": "org/other#9"})
+        self.fetch.side_effect = None
+        self.fetch.return_value["org/other#9"] = {"kind": "PullRequest", "state": "CLOSED"}
+        self.cli("check")
+        self.assertEqual(self.cli("review")[0]["signals"], [])
+
     def test_migrates_combined_registry_without_losing_notifications_or_history(self):
-        legacy = tracker.run(self.request)["data"]
+        legacy = self.save_and_check()["data"]
         record = legacy["entries"][0]
         record["history"] = [{"stage": "resolved", "fix": record["fix"]}]
         record["changes"] = [{"subject": "org/tool#42", "state": "MERGED", "at": 42}]
@@ -102,7 +180,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
     def test_status_changes_and_acknowledgements_never_rewrite_registry(self):
-        key = tracker.run(self.request)["selected"]
+        key = self.save_and_check()["selected"]
         path = tracker.STATE / "registry.json"
         before = path.stat()
         self.fetch.return_value["org/tool#42"]["state"] = "MERGED"
@@ -133,7 +211,7 @@ class TrackerTests(unittest.TestCase):
 
     def test_restored_records_do_not_inherit_stale_removal_signals(self):
         self.versions.return_value = {"tool": "1.0-11"}
-        key = tracker.run(self.request)["selected"]
+        key = self.save_and_check()["selected"]
         self.assertEqual(self.cli("review")[0]["signals"], ["tool>=1.0-10"])
         path = tracker.STATE / "registry.json"
         restored = json.loads(path.read_text())
@@ -201,7 +279,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(updated["links"], ["org/tool#42"])
 
     def test_handoff_and_rollback_are_local_and_survive_resolution(self):
-        result = tracker.run(self.request)
+        result = self.save_and_check()
         entry = result["data"]["entries"][0]
         self.fetch.assert_called_once_with(["org/tool#42"])
         self.assertEqual(entry["links"], ["org/tool#42"])
@@ -218,6 +296,8 @@ class TrackerTests(unittest.TestCase):
         key = tracker.run(self.request)["selected"]
         resolve = {"action": "resolve", "id": key, "verification": "woke twice", "removed": True}
         for bad in ({**self.request, "id": key, "stage": "resolved"}, {**self.request, "stage": "resolved"},
+                    {**self.request, "id": key, "stage": "investigating", "change": "", "targets": "",
+                     "rollback": "", "verify": ""},
                     {**resolve, "verification": " "}, {**resolve, "removed": False}):
             with self.assertRaisesRegex(tracker.Problem, "unverified"):
                 tracker.run(bad)
@@ -241,7 +321,7 @@ class TrackerTests(unittest.TestCase):
     def test_status_reports_the_most_useful_fact_without_storing_it(self):
         target = tracker.STATE / "override.conf"
         target.write_text("changed")
-        entry = tracker.run(self.request)
+        entry = self.save_and_check()
         key = entry["selected"]
         self.assertEqual(entry["status"], {key: "waiting"})
         self.fetch.return_value["org/tool#42"]["state"] = "MERGED"
@@ -261,7 +341,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(tracker.timestamp("nope"), 0)
 
     def test_merge_and_fixed_version_are_independent_and_not_repeated(self):
-        self.assertEqual(tracker.run(self.request)["changes"], 0)
+        self.assertEqual(self.save_and_check()["changes"], 0)
         self.fetch.return_value["org/tool#42"]["state"] = "MERGED"
         merged = tracker.run({"action": "check"})
         self.assertEqual(merged["changes"], 1)
@@ -274,7 +354,7 @@ class TrackerTests(unittest.TestCase):
         self.assertEqual(tracker.run({"action": "check"})["changes"], 0)
 
     def test_github_outage_keeps_the_last_good_state_and_daily_can_pause(self):
-        tracker.run(self.request)
+        self.save_and_check()
         self.fetch.side_effect = tracker.Problem("githubError")
         data = tracker.run({"action": "check"})["data"]
         self.assertEqual(data["threads"]["org/tool#42"]["state"], "OPEN")
@@ -286,7 +366,7 @@ class TrackerTests(unittest.TestCase):
         self.fetch.assert_not_called()
 
     def test_background_load_checks_once_when_due_and_preserves_the_fix(self):
-        data = tracker.run(self.request)["data"]
+        data = self.save_and_check()["data"]
         self.fetch.reset_mock()
         with patch("tracker.time.time", return_value=data["lastAttempt"] + 86399):
             self.assertEqual(tracker.run({"action": "load"})["data"], data)

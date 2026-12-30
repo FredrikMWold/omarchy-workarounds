@@ -37,6 +37,15 @@ JSON object on stdin via a quoted heredoc. Keep secrets out of records.
   suitable non-secret regular file targets after applying the change. If a fix
   is already active, preserve all still-active changes and baselines. Report
   any failed verification or incomplete registration explicitly.
+- For a workaround already in place, inspect installed files and history
+  without reapplying it. For dedicated insertion-only commits in trusted
+  repositories, repeat `--commit ROOT SHA` on `fix` instead of hashing whole
+  files. This adds the affected targets automatically. Include any other
+  targets in the JSON. Verify each installed block with `show ID`; unchanged
+  means present, not functionally tested. Record how to test it separately.
+- If a package or plugin is managed by a provider, identify the source of
+  truth and the supported update path. Preserve profile boundaries. Never
+  replace a provider-managed install with a local copy or link.
 
 ## Review or remove
 

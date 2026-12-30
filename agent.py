@@ -5,6 +5,7 @@ import json
 import subprocess
 import sys
 
+import patches
 import tracker
 
 
@@ -16,6 +17,7 @@ def details(data, entry):
         "versions": {name: data["versions"].get(name) for name in entry["packages"]},
         "lastCheck": data.get("lastCheck"),
         "error": data.get("error", ""),
+        "drift": tracker.drift(entry["fix"]) if entry["stage"] == "active" else {},
     }
 
 
@@ -25,8 +27,10 @@ def review(data):
             continue
         item = details(data, entry)
         signals = [ref for ref, thread in item["threads"].items()
-                   if ref not in item["failed"] and thread and thread["state"] in ("MERGED", "CLOSED")]
-        yield {**item, "signals": signals + entry.get("ready", []), "drift": tracker.drift(entry["fix"])}
+                   if ref not in item["failed"] and thread and (thread["state"] == "MERGED" or (
+                       thread["kind"] == "Issue" and thread["state"] == "CLOSED"
+                       and thread.get("reason") not in ("NOT_PLANNED", "DUPLICATE")))]
+        yield {**item, "signals": signals + entry.get("ready", [])}
 
 
 def strings(values):
@@ -36,7 +40,7 @@ def strings(values):
     return values
 
 
-def save(data, entry, args, fields):
+def save(data, entry, args, fields, captured):
     command = args.command
     allowed = {
         "add": {"title", "notes", "links", "packages"},
@@ -58,7 +62,7 @@ def save(data, entry, args, fields):
         if stage == "resolved":
             raise tracker.Problem("Add a new investigation for a recurrence")
         stage = "active"
-        fix = fields
+        fix = {**fields, "targets": list(dict.fromkeys(strings(fields.get("targets", [])) + list(captured)))}
     elif command == "resolve":
         if stage == "resolved":
             raise tracker.Problem("Already resolved")
@@ -88,6 +92,10 @@ def save(data, entry, args, fields):
             record["fix"]["original"] = fields["original"]
         if args.hash:
             record["fix"].setdefault("checksums", {}).update({path: tracker.checksum(path) for path in args.hash})
+        if captured:
+            record["fix"].setdefault("patches", {}).update(captured)
+        if record["fix"].get("patches", {}).keys() & record["fix"].get("checksums", {}).keys():
+            raise tracker.Problem("Choose either --hash or --commit for a file")
     elif command == "resolve":
         record["resolution"]["verification"] = fields["verification"]
     return details(data, record)
@@ -113,6 +121,8 @@ def parser():
         if command == "fix":
             sub.add_argument("--hash", action="append", default=[], metavar="FILE",
                              help="Record SHA-256 for this file target (repeatable)")
+            sub.add_argument("--commit", action="append", default=[], nargs=2, metavar=("ROOT", "SHA"),
+                             help="Track files and inserted blocks from a dedicated Git commit (repeatable)")
         if command == "resolve":
             sub.add_argument("--verified", action="store_true", required=True,
                              help="Confirm approved removal (if applicable) and successful verification")
@@ -120,6 +130,18 @@ def parser():
 
 
 def execute(args, stream):
+    if args.command == "check":
+        data, events = tracker.check()
+        return {**{k: data.get(k) for k in ("lastCheck", "failed", "error")}, "changes": len(events)}
+    captured = {}
+    if args.command == "fix":
+        for directory, revision in args.commit:
+            patch = patches.capture(directory, revision)
+            if captured.keys() & patch.keys():
+                raise tracker.Problem("Multiple commits touch the same file; review manually")
+            captured.update(patch)
+        if any(state != "unchanged" for state in tracker.drift({"patches": captured}).values()):
+            raise tracker.Problem("Cannot confirm all inserted blocks in the installed files")
     fields = None
     if args.command in ("add", "update", "fix", "resolve"):
         payload = stream.read(65537)
@@ -132,9 +154,6 @@ def execute(args, stream):
                     if not args.active or e["stage"] == "active"]
         if args.command == "review":
             return list(review(data))
-        if args.command == "check":
-            changes = tracker.refresh(data)
-            return {**{k: data.get(k) for k in ("lastCheck", "failed", "error")}, "changes": changes}
         entry = {}
         if args.command != "add":
             entry = next((e for e in data["entries"] if e["id"] == args.id), None)
@@ -142,7 +161,7 @@ def execute(args, stream):
                 raise tracker.Problem("missing")
         if args.command == "show":
             return details(data, entry)
-        return save(data, entry, args, fields)
+        return save(data, entry, args, fields, captured)
 
 
 if __name__ == "__main__":
