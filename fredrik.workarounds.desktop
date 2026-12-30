@@ -7,5 +7,14 @@ Icon=applications-utilities
 Terminal=false
 Categories=Utility;
 Keywords=Omarchy;GitHub;Fixes;Issues;Patches;
+Actions=Capture;Search;
 TryExec=omarchy-shell
 X-Fredrik-Workarounds-Managed=true
+
+[Desktop Action Capture]
+Name=Record a problem
+Exec=omarchy-shell shell summon fredrik.workarounds "{\\"new\\":true}"
+
+[Desktop Action Search]
+Name=Search workarounds
+Exec=omarchy-shell shell summon fredrik.workarounds "{\\"search\\":true}"

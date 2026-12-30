@@ -2,14 +2,18 @@
 
 import argparse
 import json
+from pathlib import Path
+import stat
 import subprocess
 import sys
 
 import patches
+import evidence
 import tracker
 
 
 def details(data, entry):
+    files = tracker.drift(entry["fix"]) if entry["stage"] == "active" else {}
     return {
         **entry,
         "threads": {ref: data["threads"].get(ref) for ref in entry["links"]},
@@ -17,7 +21,13 @@ def details(data, entry):
         "versions": {name: data["versions"].get(name) for name in entry["packages"]},
         "lastCheck": data.get("lastCheck"),
         "error": data.get("error", ""),
-        "drift": tracker.drift(entry["fix"]) if entry["stage"] == "active" else {},
+        "drift": files,
+        "status": tracker.status(data, entry, files),
+        "managed": tracker.managed(data, entry),
+        "conflicts": tracker.conflicts(data, entry),
+        "activity": data.get("activity", {}).get(entry["id"]),
+        **{key: {n: data[key][n] for n in entry["packages"] if n in data.get(key, {})}
+           for key in ("available", "running")},
     }
 
 
@@ -44,19 +54,21 @@ def save(data, entry, args, fields, captured):
     command = args.command
     allowed = {
         "add": {"title", "notes", "links", "packages"},
-        "update": {"title", "notes", "links", "packages"},
-        "fix": {"change", "targets", "rollback", "verify", "original"},
+        "update": {"title", "notes", "links", "packages", "persistence"},
+        "fix": {"change", "targets", "rollback", "verify", "original", "persistence"},
         "resolve": {"verification"},
     }
     if not isinstance(fields, dict) or not fields or fields.keys() - allowed[command]:
         raise tracker.Problem("Expected JSON fields: " + ", ".join(sorted(allowed[command])))
     for key, value in fields.items():
-        if key not in ("links", "packages", "targets") and (
+        if key not in ("links", "packages", "targets", "persistence") and (
                 not isinstance(value, str) or len(value) > 4000
                 or (not value.strip() and key not in ("notes", "original"))):
             raise tracker.Problem(f"Invalid {key}")
 
     stage = entry.get("stage", "investigating")
+    if "persistence" in fields and command != "fix" and stage != "active":
+        raise tracker.Problem("Record persistence on active fixes only")
     fix = entry.get("fix", {})
     if command == "fix":
         if stage == "resolved":
@@ -76,6 +88,8 @@ def save(data, entry, args, fields, captured):
         raise tracker.Problem("Expected individual references and a package-to-version object")
     key = tracker.edit(data, {
         "id": entry.get("id"), "stage": stage,
+        "replaceFix": command == "fix", "allowDuplicate": getattr(args, "distinct", False),
+        **({"persistence": fields["persistence"]} if "persistence" in fields else {}),
         "title": fields.get("title", entry.get("title", "")),
         "notes": fields.get("notes", entry.get("notes", "")),
         "links": "\n".join(links),
@@ -86,12 +100,17 @@ def save(data, entry, args, fields, captured):
     record = next(e for e in data["entries"] if e["id"] == key)
     if command == "fix":
         targets = record["fix"]["targets"]
-        if not set(args.hash).issubset(targets):
-            raise tracker.Problem("Each --hash must exactly match a target")
+        if not set(args.hash + args.mode).issubset(targets):
+            raise tracker.Problem("Each --hash or --mode must exactly match a target")
         if "original" in fields:
             record["fix"]["original"] = fields["original"]
         if args.hash:
             record["fix"].setdefault("checksums", {}).update({path: tracker.checksum(path) for path in args.hash})
+        for path in args.mode:
+            source = Path(path).expanduser()
+            if not source.is_absolute() or not stat.S_ISREG(source.lstat().st_mode):
+                raise tracker.Problem("Use a regular file target for --mode")
+            record["fix"].setdefault("modes", {})[path] = stat.S_IMODE(source.lstat().st_mode)
         if captured:
             record["fix"].setdefault("patches", {}).update(captured)
         if record["fix"].get("patches", {}).keys() & record["fix"].get("checksums", {}).keys():
@@ -107,20 +126,40 @@ def parser():
     commands = cli.add_subparsers(dest="command", required=True)
     commands.add_parser("list", help="List problems").add_argument("--active", action="store_true")
     commands.add_parser("show", help="Show a record and cached upstream state").add_argument("id")
+    commands.add_parser("providers", help="Suggest existing mise owners of installed targets (read only)").add_argument("id")
     commands.add_parser("check", help="Refresh GitHub state and installed versions")
     commands.add_parser("review", help="Review active fixes, cached signals and file drift (read only)")
+    panel = commands.add_parser("open", help="Open a record, search or quickly capture a symptom")
+    panel.add_argument("id", nargs="?", default="")
+    panel.add_argument("--new", action="store_true")
+    panel.add_argument("--search", action="store_true")
+    for name, description in {
+        "trial": 'After approved removal: {"note":"What changed and what remains to test"}',
+        "restore": 'After verified restoration: {"note":"Verification evidence"}',
+        "report": 'Agent progress: {"state":"running|waiting|done|failed","note":"Summary or next step"}',
+    }.items():
+        sub = commands.add_parser(name, description=description)
+        sub.add_argument("id")
+        if name == "trial":
+            sub.add_argument("--removed", action="store_true", required=True)
+        if name == "restore":
+            sub.add_argument("--verified", action="store_true", required=True)
     for command, description in {
         "add": 'Start investigating. JSON: {"title":"...", "notes":"...", "links":["owner/repo#1"], "packages":{"name":"1.0","unknown":""}}',
-        "update": "Patch title, notes, links or packages using the add format. Collections replace in full.",
+        "update": 'Patch add fields or active persistence: [{"resource":"pkgbuild:owner/repo","profile":"laptop","package":"name"}]. Collections replace in full.',
         "fix": 'Record the applied fix. JSON: {"change":"...", "targets":["/path"], "rollback":"...", "verify":"...", "original":"backup or prior values"}',
         "resolve": 'Record a verified resolution, without changing the system. JSON: {"verification":"result"}',
     }.items():
         sub = commands.add_parser(command, help=description, description=description)
         if command != "add":
             sub.add_argument("id")
+        else:
+            sub.add_argument("--distinct", action="store_true", help="Confirm a similar open problem is distinct")
         if command == "fix":
             sub.add_argument("--hash", action="append", default=[], metavar="FILE",
                              help="Record SHA-256 for this file target (repeatable)")
+            sub.add_argument("--mode", action="append", default=[], metavar="FILE",
+                             help="Monitor file permissions (repeatable)")
             sub.add_argument("--commit", action="append", default=[], nargs=2, metavar=("ROOT", "SHA"),
                              help="Track files and inserted blocks from a dedicated Git commit (repeatable)")
         if command == "resolve":
@@ -130,6 +169,18 @@ def parser():
 
 
 def execute(args, stream):
+    if args.command == "providers":
+        with tracker.registry() as data:
+            entry = tracker.find(data, {"id": args.id})
+        return {"persistence": evidence.providers(entry)}
+    if args.command == "open":
+        if args.id:
+            with tracker.registry() as data:
+                tracker.find(data, {"id": args.id})
+        payload = {"id": args.id, "new": args.new, "search": args.search}
+        subprocess.run(["omarchy-shell", "shell", "summon", "fredrik.workarounds", json.dumps(payload)],
+                       check=True, stdout=subprocess.DEVNULL, timeout=5)
+        return payload
     if args.command == "check":
         data, events = tracker.check()
         return {**{k: data.get(k) for k in ("lastCheck", "failed", "error")}, "changes": len(events)}
@@ -143,11 +194,13 @@ def execute(args, stream):
         if any(state != "unchanged" for state in tracker.drift({"patches": captured}).values()):
             raise tracker.Problem("Cannot confirm all inserted blocks in the installed files")
     fields = None
-    if args.command in ("add", "update", "fix", "resolve"):
+    if args.command in ("add", "update", "fix", "resolve", "trial", "restore", "report"):
         payload = stream.read(65537)
         if len(payload) > 65536:
             raise tracker.Problem("Input exceeds 64 KiB")
         fields = json.loads(payload)
+        if not isinstance(fields, dict):
+            raise tracker.Problem("Expected a JSON object")
     with tracker.registry() as data:
         if args.command == "list":
             return [{k: e[k] for k in ("id", "title", "stage")} for e in data["entries"]
@@ -160,6 +213,15 @@ def execute(args, stream):
             if not entry:
                 raise tracker.Problem("missing")
         if args.command == "show":
+            return details(data, entry)
+        if args.command in ("trial", "restore", "report"):
+            if not isinstance(fields.get("note"), str):
+                raise tracker.Problem("Expected a note")
+            request = {**fields, **vars(args), "action": args.command}
+            if args.command == "report":
+                tracker.report(data, request)
+            else:
+                tracker.trial(data, request)
             return details(data, entry)
         return save(data, entry, args, fields, captured)
 

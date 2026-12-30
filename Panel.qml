@@ -12,12 +12,15 @@ Item {
   property bool opened: false
 
   function open(payloadJson) {
-    let id = ""
-    try { id = String(JSON.parse(payloadJson || "{}").id || "") } catch (e) {}
+    let payload = {}
+    try { payload = JSON.parse(payloadJson || "{}") || {} } catch (e) {}
     opened = true
     if (service) service.run({action: "snapshot"})
     Qt.callLater(function() {
-      if (root.opened && registry.item) registry.item.show(id)
+      if (!root.opened || !registry.item || registry.item.form) return
+      registry.item.show(String(payload.id || ""))
+      if (payload.new === true) registry.item.start("edit")
+      else if (payload.search === true) registry.item.findProblem()
     })
   }
   function close() { opened = false }

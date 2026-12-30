@@ -19,28 +19,46 @@ FocusScope {
   property string lastRow: ""
   property bool archived: false
   property bool investigateAfterSave: false
+  property bool restoring: false
+  property bool draftEdited: false
   property real listScroll: 0
-  readonly property var entries: root.tracker.snapshot.entries
+  readonly property var entries: root.tracker.snapshot.entries.slice().sort((a, b) => Number(!!b.pinned) - Number(!!a.pinned))
   readonly property var threads: root.tracker.snapshot.threads
   readonly property var entry: entries.find(e => e.id === currentId) || null
   readonly property string problem: root.tracker.error || root.tracker.snapshot.error || ""
   readonly property bool dirty: !!form && JSON.stringify(values()) !== pristine
+  readonly property string draftText: form === "edit" ? JSON.stringify(values()) : ""
+  readonly property var draft: tracker.snapshot.drafts?.[currentId || "new"]
+  readonly property var similar: !form || currentId ? null : entries.find(e => e.stage !== "resolved" &&
+    (e.title.toLowerCase() === titleField.text.trim().toLowerCase()
+     || links.value.split(/\s+/).some(ref => e.links.includes(normalize(ref)))))
   readonly property color dim: Qt.darker(Commons.Color.popups.text, 1.4)
   implicitHeight: layout.implicitHeight
   Commons.Translations { id: strings; directory: Qt.resolvedUrl("i18n") }
 
   function statusOf(e) { return root.tracker.status[e.id] || "" }
+  function normalize(value) {
+    return value.toLowerCase().replace(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/(?:issues|pull)\/(\d+)\/?(?:[?#].*)?$/, "$1#$2")
+  }
+  function displayTitle(e) {
+    const title = e.links.includes(e.title) && threads[e.title]?.title
+    return (e.pinned ? "★ " : "") + (title || e.title)
+  }
   // Updates, fixes that may be removable and changed fix files come first.
   function attention(e) {
-    return e.changes.length > 0 || ["ready", "modified", "unchecked"].includes(statusOf(e))
+    return e.changes.length > 0 || ["ready", "modified", "unchecked", "conflict", "trial", "persistence",
+      "released", "available", "restart"].includes(statusOf(e)) ||
+      ["failed", "waiting"].includes(tracker.snapshot.activity?.[e.id]?.state)
   }
   function matches(e, query) {
     if (!query) return true
-    return [e.title, e.notes, e.fix.change, ...e.fix.targets, ...e.links,
+    return [e.title, e.notes, e.fix.change, ...e.fix.targets, ...e.links, ...(e.persistence || []).map(p => p.resource),
             ...Object.keys(e.packages), ...e.links.map(ref => threads[ref]?.title || "")]
       .some(value => value.toLowerCase().includes(query))
   }
   function summary(e) {
+    const job = tracker.snapshot.activity?.[e.id]
+    if (job && job.state !== "done") return strings.t("job." + job.state)
     const status = statusOf(e)
     if (status === "ready" && e.stage === "active") return strings.t("removal")
     if (status === "modified" || status === "unchecked") return strings.t("reviewChanges")
@@ -111,9 +129,49 @@ FocusScope {
     else dismiss()
   }
   function leaveForm(closing) {
-    if (dirty) ask("discardConfirm", "discard", () => closing ? dismiss() : navigate(currentId))
+    if (dirty) ask("discardConfirm", "discard", () => {
+      draftTimer.stop()
+      if (form === "edit") tracker.run({action: "draft", id: currentId, values: null})
+      form = ""
+      if (closing) dismiss()
+      else navigate(currentId)
+    })
     else if (closing) dismiss()
     else navigate(currentId)
+  }
+  onDraftTextChanged: {
+    if (draftText && !restoring) {
+      if (draftText !== pristine) draftEdited = true
+      draftTimer.restart()
+    }
+    else draftTimer.stop()
+  }
+  Timer {
+    id: draftTimer
+    interval: 550
+    onTriggered: {
+      if (root.form !== "edit" || !root.draftEdited) return
+      root.tracker.run({action: "draft", id: root.currentId, expected: root.original, values: root.dirty ? root.values() : null})
+    }
+  }
+  function resumeDraft() {
+    if (!form) start("edit")
+    if (!draft) return
+    restoring = true
+    const v = draft.values
+    original = draft.original
+    titleField.text = v.title
+    notes.value = v.notes
+    links.value = v.links
+    packages.value = v.packages
+    change.value = v.change
+    targets.value = v.targets
+    rollback.value = v.rollback
+    verify.value = v.verify
+    fields.fixed = !!(v.change || v.targets || v.verify || v.rollback)
+    fields.packaged = fields.fixed || !!v.packages
+    restoring = false
+    titleField.forceActiveFocus()
   }
   function ask(message, action, accept) {
     confirm.message = strings.t(message)
@@ -153,12 +211,18 @@ FocusScope {
     root.tracker.error = ""
     form = kind
     pristine = JSON.stringify(values())
+    draftEdited = false
     scroll.contentY = 0
     if (kind === "resolve") verification.focusField()
     else titleField.forceActiveFocus()
   }
-  function save(investigate = false) {
+  function save(investigate = false, distinct = false) {
     if (root.tracker.busy) return
+    if (similar && !distinct) {
+      ask("duplicate", "saveAnyway", () => save(investigate, true))
+      return
+    }
+    draftTimer.stop()
     investigateAfterSave = investigate
     if (form === "resolve") {
       send("resolve", values())
@@ -166,7 +230,7 @@ FocusScope {
     }
     const v = values()
     const hasFix = [v.change, v.targets, v.rollback, v.verify].some(text => text.trim())
-    root.tracker.run(Object.assign(v, {action: "save", id: currentId, expected: original,
+    root.tracker.run(Object.assign(v, {action: "save", id: currentId, expected: original, allowDuplicate: distinct,
       stage: original?.stage === "resolved" ? "resolved" : hasFix ? "active" : "investigating"}))
   }
   function send(action, extra) {
@@ -175,6 +239,8 @@ FocusScope {
   function askAgent(action) {
     const prompt = Agent.prompt(action, currentId)
     if (!prompt) return
+    if (currentId && tracker.snapshot.activity?.[currentId]?.state === "running") return
+    if (currentId) tracker.run({action: "report", id: currentId, state: "running", note: ""})
     Quickshell.execDetached(["omarchy-agent-prompt", prompt])
     dismiss()
   }
@@ -255,6 +321,10 @@ FocusScope {
       const launch = root.investigateAfterSave
       root.navigate(id)
       if (launch) root.askAgent("investigate")
+    }
+    function onErrorChanged() {
+      if (root.tracker.error && root.form === "edit" && root.dirty && root.tracker.error !== "stale")
+        draftTimer.restart()
     }
     function onSnapshotChanged() { Qt.callLater(root.restore) }
   }
@@ -405,7 +475,7 @@ FocusScope {
       width: parent.width - Style.space(20)
       spacing: Style.space(12)
       Label {
-        text: tile.modelData.title
+        text: root.displayTitle(tile.modelData)
         font.pixelSize: Style.font.body
         color: tile.modelData.stage === "resolved" ? root.dim : Commons.Color.popups.text
         maximumLineCount: 2
@@ -444,7 +514,7 @@ FocusScope {
       Label {
         text: root.form === "resolve" ? strings.t("resolve")
           : root.form ? strings.t(root.original ? "edit" : "newRecord")
-          : root.entry ? root.entry.title : strings.t("title")
+          : root.entry ? root.displayTitle(root.entry) : strings.t("title")
         font.pixelSize: Style.font.subtitle
         font.bold: true
       }
@@ -516,6 +586,10 @@ FocusScope {
       layoutDirection: Qt.RightToLeft
       spacing: Style.space(4)
       Action {
+        text: strings.t(root.entry?.pinned ? "unpin" : "pin")
+        onClicked: root.send("pin")
+      }
+      Action {
         visible: root.entry?.stage === "investigating"
         text: strings.t("adopt")
         tooltipText: strings.t("adoptTip")
@@ -528,6 +602,10 @@ FocusScope {
       Action {
         text: strings.t(root.tracker.feedback === "copied" ? "copied" : "handoff")
         onClicked: root.tracker.run({action: "copy", id: root.currentId})
+      }
+      Action {
+        text: strings.t("diagnostic")
+        onClicked: root.send("diagnostic")
       }
       Action {
         visible: root.entry?.stage !== "active"
@@ -586,6 +664,16 @@ FocusScope {
           readonly property var filtered: groups.reduce((rows, group) => rows.concat(group.rows), []).concat(resolved)
           Layout.fillWidth: true
           spacing: Style.space(6)
+          Action {
+            visible: !!root.draft
+            text: strings.t("resumeDraft")
+            onClicked: root.resumeDraft()
+          }
+          Action {
+            visible: !!root.tracker.snapshot.deleted
+            text: strings.t("undo")
+            onClicked: root.tracker.run({action: "undo"})
+          }
           Caption {
             visible: !list.matching.length
             Layout.topMargin: Style.space(12)
@@ -636,9 +724,14 @@ FocusScope {
           readonly property var record: root.entry || ({id: "", title: "", notes: "", stage: "investigating",
             changes: [], links: [], packages: {}, ready: [], fix: {change: "", targets: []}})
           readonly property string status: root.statusOf(record)
+          readonly property var job: root.tracker.snapshot.activity?.[record.id]
+          readonly property var owners: root.tracker.managed[record.id] || []
+          readonly property var overlaps: root.tracker.conflicts[record.id] || []
+          readonly property bool snoozed: record.snooze === -1 || record.snooze > Date.now() / 1000
           readonly property var actions: {
             if (record.stage === "resolved") return ["recurrence"]
-            if (status === "merged" && !Object.values(record.packages).some(v => !!v))
+            if (record.trial) return ["verify", "restore"]
+            if (["merged", "released"].includes(status) && !Object.values(record.packages).some(v => !!v))
               return ["release", record.stage === "active" ? "reviewFix" : "investigate"]
             if (record.stage === "active")
               return status === "ready" ? ["removal", "reviewFix"] : ["reviewFix", "removal"]
@@ -650,11 +743,52 @@ FocusScope {
               if (!record.links.includes(pr) && !items.includes(pr)) items.push(pr)
             return items
           }, [])
-          readonly property var history: (record.history || []).filter(h => h.fix?.change || h.resolution)
+          readonly property var history: (record.history || []).filter(h => h.fix?.change || h.resolution || h.restored)
           Label {
             color: root.attention(detail.record) ? Commons.Color.accent : root.dim
-            text: detail.status ? strings.t("statusLine").arg(strings.t("stage." + detail.record.stage)).arg(strings.t("status." + detail.status))
+            text: detail.record.trial ? strings.t("status.trial")
+              : detail.status ? strings.t("statusLine").arg(strings.t("stage." + detail.record.stage)).arg(strings.t("status." + detail.status))
               : strings.t("stage." + detail.record.stage)
+          }
+          Caption {
+            visible: detail.overlaps.length > 0
+            text: strings.t("overlap").arg(detail.overlaps.join(", "))
+            color: Commons.Color.urgent
+          }
+          Label {
+            visible: !!detail.record.trial
+            text: detail.record.trial?.note || ""
+          }
+          ColumnLayout {
+            visible: !!detail.job
+            Layout.fillWidth: true
+            RowLayout {
+              Caption {
+                text: detail.job ? strings.t("job." + detail.job.state) : ""
+                color: Commons.Color.accent
+              }
+              Action {
+                text: strings.t("read")
+                onClicked: root.send("report", {state: "dismiss"})
+              }
+            }
+            Label {
+              visible: !!text
+              text: detail.job?.note || ""
+              maximumLineCount: root.opened.includes("report") ? 200 : 3
+              elide: Text.ElideRight
+              id: agentReport
+            }
+            Action {
+              visible: agentReport.truncated || root.opened.includes("report")
+              text: strings.t(root.opened.includes("report") ? "less" : "more")
+              onClicked: root.toggle("report")
+            }
+          }
+          Action {
+            visible: !!root.draft
+            text: strings.t("resumeDraft")
+            onClicked: root.resumeDraft()
           }
           ColumnLayout {
             visible: detail.record.changes.length > 0
@@ -715,6 +849,8 @@ FocusScope {
               delegate: Action {
                 required property string modelData
                 required property int index
+                enabled: detail.job?.state !== "running"
+                opacity: enabled ? 1 : 0.5
                 bordered: index === 0
                 iconText: "\u{F06A9}"
                 iconSize: Style.font.body
@@ -722,6 +858,44 @@ FocusScope {
                 tooltipText: strings.t(modelData + "Tip")
                 onClicked: root.askAgent(modelData)
               }
+            }
+          }
+          Section {
+            name: "ownership"
+            visible: detail.record.stage === "active"
+            note: detail.owners.length ? strings.t("mise").arg(detail.owners.map(p => p.resource.split(":")[0])
+              .filter((name, i, all) => all.indexOf(name) === i).join(", ")) : strings.t("localOnly")
+            Repeater {
+              model: detail.owners
+              delegate: ColumnLayout {
+                id: ownerRow
+                required property var modelData
+                Layout.fillWidth: true
+                spacing: 0
+                Label { text: ownerRow.modelData.resource }
+                Caption {
+                  text: [ownerRow.modelData.profile, strings.t("owner." + ownerRow.modelData.state),
+                    ownerRow.modelData.package && root.tracker.snapshot.versions[ownerRow.modelData.package]].filter(Boolean).join("  ")
+                }
+              }
+            }
+            Action {
+              text: strings.t("persist")
+              onClicked: root.askAgent("persist")
+            }
+          }
+          Section {
+            name: "preview"
+            visible: detail.record.stage === "active"
+            note: detail.overlaps.length ? strings.t("status.conflict") : ""
+            Label { text: detail.record.fix.rollback || "" }
+            Caption { text: strings.t("verify") }
+            Label { text: detail.record.fix.verify || "" }
+            Caption { text: strings.t("approval") }
+            Action {
+              visible: !detail.record.trial
+              text: strings.t("disable")
+              onClicked: root.askAgent("disable")
             }
           }
           Section {
@@ -816,6 +990,10 @@ FocusScope {
                       ? strings.t("threadLine").arg(threadRow.modelData).arg(strings.t(threadRow.stateKey)).arg(root.date(threadRow.thread.updatedAt))
                       : strings.t("statusLine").arg(threadRow.modelData).arg(strings.t(threadRow.known ? threadRow.stateKey : "unavailable"))
                   }
+                  Caption {
+                    visible: !!threadRow.thread.release || !!threadRow.thread.releaseError
+                    text: threadRow.thread.release ? strings.t("included").arg(threadRow.thread.release) : strings.t("releaseError")
+                  }
                 }
                 IconAction {
                   visible: threadRow.known
@@ -835,26 +1013,90 @@ FocusScope {
             }
             Repeater {
               model: Object.keys(detail.record.packages)
-              delegate: RowLayout {
+              delegate: ColumnLayout {
                 id: packageRow
                 required property string modelData
                 readonly property string target: detail.record.packages[modelData] || ""
+                readonly property string available: root.tracker.snapshot.available?.[modelData] || ""
+                readonly property string running: root.tracker.snapshot.running?.[modelData] || ""
                 Layout.fillWidth: true
+                spacing: 0
                 Label {
                   text: strings.t("version").arg(packageRow.modelData).arg(root.tracker.snapshot.versions[packageRow.modelData] || strings.t("notInstalled"))
                 }
                 Caption {
-                  visible: !!packageRow.target
-                  Layout.fillWidth: false
-                  text: strings.t("target").arg(packageRow.target)
+                  visible: !!text
+                  text: [packageRow.target && strings.t("target").arg(packageRow.target),
+                    packageRow.available && strings.t("repoVersion").arg(packageRow.available),
+                    packageRow.running && strings.t("running").arg(packageRow.running)].filter(Boolean).join("  ")
                 }
+              }
+            }
+            Caption {
+              visible: !!detail.record.environment && Object.keys(detail.record.environment.versions).length > 0
+              text: strings.t("baseline").arg(Object.entries(detail.record.environment?.versions || {}).map(pair => pair.join(" ")).join(", "))
+            }
+          }
+          Section {
+            name: "followUp"
+            visible: detail.record.stage !== "resolved"
+            note: detail.snoozed ? strings.t("quiet") : ""
+            Flow {
+              Layout.fillWidth: true
+              Action {
+                visible: detail.snoozed
+                text: strings.t("resume")
+                onClicked: root.send("snooze", {seconds: 0})
+              }
+              Action {
+                visible: !detail.snoozed
+                text: strings.t("tomorrow")
+                onClicked: root.send("snooze", {seconds: 86400})
+              }
+              Action {
+                visible: !detail.snoozed
+                text: strings.t("week")
+                onClicked: root.send("snooze", {seconds: 604800})
+              }
+              Action {
+                visible: !detail.snoozed
+                text: strings.t("mute")
+                onClicked: root.send("snooze", {seconds: -1})
+              }
+            }
+            Action {
+              visible: detail.record.links.some(ref => root.threads[ref]?.public && !root.tracker.snapshot.failed.includes(ref))
+              enabled: !root.tracker.briefing && detail.job?.state !== "running"
+              text: strings.t("brief")
+              onClicked: root.ask("briefConfirm", "brief", () => root.tracker.summarize(root.currentId))
+            }
+            Action {
+              visible: !!detail.record.autoBrief || (root.tracker.snapshot.daily && detail.record.links.some(ref => root.threads[ref]?.public))
+              text: strings.t(detail.record.autoBrief ? "autoOff" : "autoOn")
+              onClicked: {
+                if (detail.record.autoBrief) root.send("autoBrief", {enabled: false})
+                else root.ask("autoConfirm", "autoOn", () => root.send("autoBrief", {enabled: true}))
               }
             }
           }
           Section {
             name: "history"
-            visible: detail.history.length > 0
-            note: Commons.I18n.formatNumber(detail.history.length)
+            visible: detail.history.length + (detail.record.timeline?.length || 0) + (detail.record.findings?.length || 0) > 0
+            Repeater {
+              model: detail.record.timeline || []
+              delegate: Caption {
+                required property var modelData
+                text: strings.t("transition").arg(root.date(modelData.at) + "  " + modelData.subject).arg(strings.t(
+                  ["missing", "unavailable", "modified"].includes(modelData.state) ? "file." + modelData.state : modelData.state))
+              }
+            }
+            Repeater {
+              model: detail.record.findings || []
+              delegate: Label {
+                required property var modelData
+                text: root.date(modelData.at) + "  " + modelData.notes
+              }
+            }
             Repeater {
               model: detail.history
               delegate: ColumnLayout {
@@ -866,6 +1108,7 @@ FocusScope {
                 Caption { visible: past.when > 0; text: root.date(past.when) }
                 Label { visible: !!text; text: past.modelData.fix?.change || "" }
                 Label { visible: !!text; text: past.modelData.resolution?.verification || "" }
+                Label { visible: !!text; text: past.modelData.restored || "" }
               }
             }
           }
@@ -883,6 +1126,20 @@ FocusScope {
             Layout.fillWidth: true
             maximumLength: 120
             placeholderText: strings.t("problem")
+            onTextEdited: {
+              if (root.currentId || links.value || !text.startsWith("https://github.com/")) return
+              const ref = root.normalize(text.trim())
+              if (/^[\w.-]+\/[\w.-]+#[1-9]\d*$/.test(ref)) {
+                links.value = ref
+                text = ref
+                selectAll()
+              }
+            }
+          }
+          Caption {
+            visible: !!root.similar
+            text: strings.t("similar").arg(root.similar?.title || "")
+            color: Commons.Color.accent
           }
           Field { id: notes; label: strings.t("notes") }
           Field { id: links; label: strings.t("links"); hint: "owner/repo#123" }
@@ -955,6 +1212,13 @@ FocusScope {
         text: strings.t("reviewAll")
         tooltipText: strings.t("reviewAllTip")
         onClicked: root.askAgent("reviewAll")
+      }
+      IconAction {
+        visible: root.tracker.snapshot.daily
+        iconText: "\u{F00ED}"
+        selected: !!root.tracker.snapshot.weekly
+        tooltipText: strings.t(root.tracker.snapshot.weekly ? "weeklyOff" : "weeklyOn")
+        onClicked: root.tracker.run({action: "weekly", enabled: !root.tracker.snapshot.weekly})
       }
       Caption { Layout.fillWidth: false; text: strings.t("daily") }
       ToggleSwitch {

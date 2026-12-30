@@ -42,18 +42,65 @@ text files up to 1 MiB. Edits inside a block require review; edits elsewhere
 do not. Intact blocks do not prove the workaround still works. Nothing is
 automatically reverted. For other changes use `fix --help`.
 
+## Persistence and retirement
+
+`workarounds providers ID` suggests existing mise declarations from installed
+plugin Git origins and package ownership with a matching PKGBUILD receipt.
+Inspect the suggestions, then record the confirmed resources using `update ID`
+or `fix ID`. Both accept a `persistence` array, for example:
+
+```json
+{"persistence":[{"resource":"pkgbuild:owner/repo","profile":"laptop","package":"sleep-fix"}]}
+```
+
+`shared` refers to `config.toml`; `laptop` to `config.laptop.toml`. The check
+reads selected global mise configs, not the Mise panel. It never runs bootstrap.
+An absent declaration, inactive profile, missing package or changed target
+needs review. `--mode` monitors file permissions separately from `--hash`.
+
+**Rollback preview** shows the recorded procedure. The interactive agent
+checks current targets, overlapping fixes and provider ownership before asking
+for approval. After actual disablement, `trial ID --removed` records a pending
+test. `restore ID --verified` records a verified restoration; `resolve ID
+--verified` records success without the workaround. None executes instructions
+from a record.
+
+## Monitoring
+
+Checks inspect recent GitHub maintainer activity and compare merged commits
+against the ten most recent GitHub releases, excluding drafts and prereleases.
+An included tag proves ancestry, not the first fixed version or a working fix.
+The agent verifies the distribution package threshold separately. Repository
+versions come from local pacman sync databases (which may be stale); live
+versions are shown for Hyprland and identifiable running kernels only.
+With daily checks enabled, pacman transactions trigger a debounced local
+recheck, with a package database timestamp fallback. The calendar button
+enables a weekly digest. Mute and snooze affect this machine only.
+
+Interactive agent actions use Omarchy's default agent. `report ID` records
+progress, requests for input and completion. **Summarize upstream** optionally
+uses Copilot CLI in the background with tools disabled. It sends only cached
+public GitHub titles, references and status, never local notes or file contents.
+Automatic summaries require separate per-problem consent and use account
+credits. They pause when muted or when daily checks are off.
+
 ## Keys
 
 Arrows or `hjkl` move, `Enter` opens, `Left` or `Escape` goes back.
 `/` searches including resolved problems, `N` adds, `E` edits, `R` refreshes
 and `Ctrl+Enter` saves. **Save & investigate** hands the saved problem to an
 agent. GitHub-linked pull requests can be tracked without subscribing.
+`workarounds open ID`, `open --new` and `open --search` are available for
+launcher shortcuts. Pasting a GitHub issue or PR URL into the title captures
+its reference. Drafts stay local; the most recent deletion is undoable for
+24 hours. Explicit discard clears the draft.
 
 ## Data
 
 Everything is in `~/.local/state/omarchy/workarounds/`. `registry.json` holds your
 records and can be tracked with a profile-specific dotfile manager. Keep
-`cache.json` and locks local. No mise plugin or provider is required.
+`cache.json` (including drafts, activity, observed versions, notification
+preferences and undo data) and locks local. No mise plugin or provider is required.
 Panel saves are local. With daily checks enabled, the plugin refreshes
 GitHub and package data in the background after saving and when due.
 With checks disabled, refresh manually. Following a thread is always explicit.

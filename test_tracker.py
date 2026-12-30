@@ -9,6 +9,8 @@ import unittest
 from unittest.mock import patch
 
 import agent
+import brief
+import evidence
 import launcher
 import tracker
 
@@ -28,7 +30,7 @@ class LauncherTests(unittest.TestCase):
 
     def test_adopts_only_unmodified_legacy_launcher(self):
         self.path.parent.mkdir()
-        legacy = launcher.TEMPLATE.read_bytes().split(b"TryExec=")[0]
+        legacy = launcher.TEMPLATE.read_bytes().split(b"Actions=")[0]
         custom = legacy.replace(b"Name=Workarounds", b"Name=My fixes")
         self.path.write_bytes(custom)
         launcher.install(self.path)
@@ -74,6 +76,7 @@ class TrackerTests(unittest.TestCase):
         }}
         self.versions = self.enterContext(patch.object(tracker, "installed_versions"))
         self.versions.return_value = {"tool": "1.0-2"}
+        self.packages = self.enterContext(patch.object(tracker.evidence, "packages", return_value=({}, {})))
         self.request = dict(action="save", title="<img src='bad'>", notes="Testing",
                             stage="active", change="Override", targets="/etc/tool.conf\ntool.service",
                             rollback="Remove only the override", verify="Check after restart",
@@ -103,6 +106,125 @@ class TrackerTests(unittest.TestCase):
         data = tracker.run({"action": "check"})["data"]
         self.assertEqual(data["entries"][0]["notes"], "new evidence")
         self.assertEqual(list(data["threads"]), ["other/tool#1"])
+
+    def test_release_requires_ancestry_and_stable_tag_not_just_newer_date(self):
+        releases = [{"tagName": name, "publishedAt": "2026-12-01", "isPrerelease": name == "beta"}
+                    for name in ("beta", "v4.1", "v4.0", "bad\"tag")]
+        def query(text, variables):
+            if "releases(" in text:
+                return {"repository": {"releases": {"nodes": releases}}}
+            self.assertNotIn("beta", text)
+            self.assertNotIn("bad", text)
+            return {"repository": {"t0": {"compare": {"status": "BEHIND"}},
+                                   "t1": {"compare": {"status": "DIVERGED"}}}}
+        self.assertEqual(evidence.release(query, "org", "tool", "a" * 40), "v4.1")
+        self.assertIsNone(evidence.release(query, "org", "tool", "unverified"))
+
+    def test_update_rechecks_packages_locally_and_rejects_running_mismatch(self):
+        self.packages.return_value = ({"hyprland": "0.58.0-1"}, {"hyprland": "0.57.2"})
+        self.versions.return_value = {"hyprland": "0.57.2-12.1"}
+        key = tracker.run({**self.request, "packages": "hyprland>=0.58.0"})["selected"]
+        initial = tracker.run({"action": "check"})
+        self.assertEqual(initial["status"][key], "available")
+        self.fetch.reset_mock()
+        self.versions.return_value = {"hyprland": "0.58.0-1"}
+        with patch("tracker.package_stamp", return_value="changed"):
+            local = tracker.run({"action": "packages"})
+        self.assertEqual(local["status"][key], "restart")
+        self.assertEqual(local["data"]["lastCheck"], initial["data"]["lastCheck"])
+        self.assertEqual(local["data"]["threads"], initial["data"]["threads"])
+        self.fetch.assert_not_called()
+        self.packages.return_value = ({}, {"hyprland": "0.58.0"})
+        self.assertEqual(tracker.run({"action": "check"})["status"][key], "ready")
+
+    def test_trial_and_restore_preserve_owner_and_require_restored_mode(self):
+        path = tracker.STATE / "hook"
+        path.write_text("test")
+        path.chmod(0o644)
+        item = {"resource": "pkgbuild:org/my-fix", "profile": "laptop", "package": "my-fix"}
+        key = self.cli("add", payload={"title": "Suspend"})["id"]
+        self.cli("fix", key, "--mode", str(path), payload={"targets": [str(path)], "change": "disable",
+                 "rollback": "restore", "verify": "resume", "persistence": [item]})
+        with patch("evidence.configs", return_value={"laptop": {"bootstrap": {"packages": {item["resource"]: "latest"}}}}):
+            self.versions.return_value = {"my-fix": "1"}
+            self.cli("check")
+        self.assertEqual(self.cli("show", key)["managed"][0]["state"], "declared")
+        path.chmod(0o755)
+        trial = self.cli("trial", key, "--removed", payload={"note": "test after reboot"})
+        self.assertEqual(trial["status"], "trial")
+        with self.assertRaisesRegex(tracker.Problem, "drifted"):
+            self.cli("restore", key, "--verified", payload={"note": "not yet"})
+        with self.assertRaisesRegex(tracker.Problem, "trialLocked"):
+            self.cli("fix", key, payload={"targets": ["new"], "change": "new", "rollback": "undo", "verify": "test"})
+        path.chmod(0o644)
+        restored = self.cli("restore", key, "--verified", payload={"note": "back"})
+        self.assertNotIn("trial", restored)
+        self.assertEqual(restored["persistence"], [item])
+        self.assertEqual(restored["history"][0]["trial"]["note"], "test after reboot")
+
+    def test_provider_detection_requires_both_receipt_and_package_ownership(self):
+        state = tracker.STATE / "mise-pkgbuild"
+        state.mkdir()
+        receipt = state / "github.com_org_my-fix"
+        receipt.write_text("a" * 40 + "\nmy-fix\n")
+        entry = {"fix": {"targets": ["/usr/lib/my-hook"]}}
+        resource = "pkgbuild:org/my-fix"
+        config = {"laptop": {"bootstrap": {"packages": {resource: "latest"}}}}
+        with patch.dict("os.environ", XDG_STATE_HOME=str(tracker.STATE)), patch("evidence.configs", return_value=config), \
+                patch("evidence.output", return_value="other-package\n") as output:
+            self.assertEqual(evidence.providers(entry), [])
+            output.return_value = "my-fix\n"
+            self.assertEqual(evidence.providers(entry), [{"profile": "laptop", "package": "my-fix", "resource": resource}])
+            receipt.unlink()
+            self.assertEqual(evidence.providers(entry), [])
+
+    def test_local_activity_drafts_snooze_and_undo_do_not_leak_into_registry(self):
+        key = self.cli("add", payload={"title": "Suspend"})["id"]
+        registry = tracker.STATE / "registry.json"
+        before = registry.read_bytes()
+        tracker.run({"action": "draft", "id": key, "values": {"notes": "unfinished"}})
+        self.cli("report", key, payload={"state": "waiting", "note": "test dock"})
+        with patch("tracker.time.time", return_value=100):
+            data = tracker.run({"action": "snooze", "id": key, "seconds": 86400})["data"]
+        self.assertEqual(registry.read_bytes(), before)
+        data["entries"][0]["changes"] = [{"state": "MERGED"}]
+        self.assertEqual(tracker.notifications(data, [key], 101)["updated"], [])
+        self.assertEqual(tracker.notifications(data, [], 86501)["updated"], [key])
+        self.assertEqual(tracker.notifications(data, [], 86502)["updated"], [])
+        tracker.run({"action": "delete", "id": key})
+        self.assertNotIn("Suspend", registry.read_text())
+        tracker.run({"action": "undo"})
+        self.assertEqual(self.cli("show", key)["title"], "Suspend")
+
+    def test_duplicate_guard_and_shared_targets(self):
+        key = tracker.run(self.request)["selected"]
+        with self.assertRaisesRegex(tracker.Problem, "duplicate"):
+            self.cli("add", payload={"title": "Another title", "links": ["Org/Tool#42"]})
+        tracker.run({**self.request, "title": "Another fix", "links": ""})
+        entry = self.cli("show", key)
+        self.assertEqual(entry["conflicts"], ["Another fix"])
+        self.assertEqual(entry["status"], "conflict")
+
+    def test_summary_is_opt_in_excludes_private_data_and_cannot_overwrite_newer_report(self):
+        key = tracker.run(self.request)["selected"]
+        self.fetch.return_value["org/tool#42"].update(public=True, title="Public title")
+        self.cli("check")
+        with patch.object(brief, "summarize") as model:
+            brief.run(key, automatic=True)
+            model.assert_not_called()
+            def answer(context):
+                self.assertNotIn(self.request["notes"], context)
+                self.assertNotIn("Override", context)
+                self.assertIn("Public title", context)
+                self.cli("report", key, payload={"state": "waiting", "note": "newer"})
+                return "obsolete"
+            model.side_effect = answer
+            brief.run(key)
+        self.assertEqual(self.cli("show", key)["activity"]["note"], "newer")
+        self.fetch.return_value["org/tool#42"]["public"] = False
+        self.cli("check")
+        with self.assertRaisesRegex(tracker.Problem, "noPublic"):
+            brief.run(key)
 
     def test_track_commit_ignores_unrelated_edits_and_notifies_once_on_drift(self):
         repo = tracker.STATE / "plugin"

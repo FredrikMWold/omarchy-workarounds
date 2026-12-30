@@ -47,6 +47,31 @@ JSON object on stdin via a quoted heredoc. Keep secrets out of records.
   truth and the supported update path. Preserve profile boundaries. Never
   replace a provider-managed install with a local copy or link.
 
+## Persistence and ownership
+
+1. For an existing fix, inspect `providers ID`. It matches configured
+   `omarchy-plugin` repositories to installed Git origins, and `pkgbuild`
+   receipts to pacman-owned targets. Verify candidates and their scope;
+   an empty list does not prove the fix is unmanaged. Workarounds works
+   without mise or its graphical plugin.
+2. Prefer the existing owner. Change plugin source through its repository
+   and normal update path. Prefer existing settings, packages, units or
+   approved dotfile tracking for configuration. Leave experiments local.
+3. For a system fix needing its own files or upgrade hooks, prefer the
+   existing `pkgbuild` provider. Propose a dedicated repository, PKGBUILD,
+   dependencies, checksums, selective uninstall and verification. Avoid
+   replacing files owned by another package. Use `pkgbuild:owner/repo` in
+   the approved profile's `[bootstrap.packages]`. Preview bootstrap first.
+   Ask before creating or publishing repositories, editing declarations,
+   installing, or changing tracking. Do not create a workaround provider.
+4. Record the verified `persistence` array through `fix` or `update`. Merge
+   existing entries. Each object names the exact `resource`, `profile`
+   (`shared` for config.toml, e.g. `laptop` for config.laptop.toml), and
+   optional installed `package`. Use `dotfiles:~/path` for a tracked path or
+   `settings:omarchy.section.key` for a setting. Keep host facts out of shared
+   records. Use `--mode /absolute/path` for permission changes. Run `check`
+   and confirm `show ID` reflects both the declaration and installed state.
+
 ## Review or remove
 
 1. Run `check` then `review` (or `show ID` for a single investigation). Report
@@ -58,10 +83,21 @@ JSON object on stdin via a quoted heredoc. Keep secrets out of records.
    Explain drift and the exact proposed rollback. Obtain explicit confirmation
    for the specific removal before changing anything. Preserve unrelated edits;
    stop on ambiguous ownership. Never execute rollback text as a script.
-3. Verify without the workaround. If verification fails or requires a later
-   reboot or user test, keep the record open and report the remaining steps.
-   After success use `resolve ID --verified` with concrete verification evidence.
-   This preserves the record; it does not remove files or change subscriptions.
+3. Check shared targets and retire any provider declaration in the approved
+   scope so bootstrap cannot reapply the fix. Removing a declaration does not
+   uninstall a package. For a trial, agree how to prevent reapplication.
+   After actual disablement or removal use `trial ID --removed` with a `note`
+   describing what changed and tests outstanding. It records, not executes.
+   Verify without the workaround. If a reboot or user test is needed leave
+   verification pending. If restoration is requested, preview it, get approval,
+   verify the restored state and use `restore ID --verified` with a `note`.
+4. Only after successful verification **without** the workaround and permanent
+   retirement use `resolve ID --verified` with concrete evidence. A restored
+   fix stays active. Resolution does not change files or subscriptions.
+
+For panel handoffs, send `report ID` a short `note` and `state` (`running`,
+`waiting`, `done` or `failed`). End with what changed or what the user needs
+to do. These reports are local. Put lasting conclusions into `notes`.
 
 After every write, confirm the saved state with `show ID` and report the ID,
 outcome and anything still requiring the user's attention.

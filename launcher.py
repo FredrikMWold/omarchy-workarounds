@@ -24,7 +24,7 @@ def install(destination, template=TEMPLATE, marker=MARKER, mode=0o644):
         if existing == contents:
             return True
         # Only adopt the exact, unmodified desktop entry shipped with v1.1.
-        legacy = marker == MARKER and existing == contents.removesuffix(b"TryExec=omarchy-shell\n" + MARKER + b"\n")
+        legacy = marker == MARKER and existing == contents.split(b"Actions=", 1)[0]
         if not legacy and marker not in existing.splitlines():
             return False
     destination.parent.mkdir(parents=True, exist_ok=True)
