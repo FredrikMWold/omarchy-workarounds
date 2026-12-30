@@ -30,6 +30,9 @@ CACHE_FIELDS = ("threads", "versions", "failed", "lastAttempt", "lastCheck", "er
                 "weekly", "lastDigest", "activity")
 LOCAL_FIELDS = ("lastDrift", "snooze", "timeline", "environment", "pinned", "autoBrief", "offered",
                 "search", "discovery", "dismissed")
+INVESTIGATION_FIELDS = ("notes", "links", "packages", "roles", "research")
+SHARED_FIELDS = ("id", "title", *INVESTIGATION_FIELDS)
+EMPTY_FIX = {"change": "", "targets": [], "rollback": "", "verify": ""}
 
 
 class Problem(Exception):
@@ -53,7 +56,7 @@ def find(data, request):
         expected = request["expected"]
         if not isinstance(expected, dict) or any(
             entry.get(field) != expected.get(field)
-            for field in ("title", "notes", "links", "packages", "stage", "fix", "trial", "persistence",
+            for field in ("scope", "title", "notes", "links", "packages", "stage", "fix", "trial", "persistence",
                           "roles", "research", "search")
         ):
             raise Problem("stale")
@@ -143,6 +146,9 @@ def edit(data, request):
     if len(data["entries"]) > 100 or len(refs) > 20 or len(packages) > 20:
         raise Problem("limit")
     stage = request["stage"]
+    scope = request.get("scope", entry.get("scope", "local"))
+    if scope not in ("local", "shared"):
+        raise Problem("badEntry")
     previous = entry.get("fix", {})
     if entry.get("trial") and stage != "resolved" and (
             any(previous.get(k) != v for k, v in fix.items()) or request.get("replaceFix")):
@@ -184,7 +190,7 @@ def edit(data, request):
     if entry.get("packages") != packages or stage == "resolved":
         entry["ready"] = []
         entry.pop("offered", None)
-    entry.update(title=title, notes=notes, stage=stage, links=refs, packages=packages, fix=fix)
+    entry.update(title=title, notes=notes, stage=stage, links=refs, packages=packages, fix=fix, scope=scope)
     if request.get("summary"):
         research(entry, {"summary": request["summary"], "outcome": "matched" if refs else "none"})
     if (activating or request.get("replaceFix")) and entry.get("research", {}).get("outcome") not in ("matched", "none"):
@@ -224,7 +230,7 @@ def handoff(data, entry):
     for name, target in entry["packages"].items():
         lines.append(f"{name}: installed {data['versions'].get(name, 'unknown')}, fixed in {target or 'unknown'}")
     for item in entry.get("persistence", []):
-        lines.append(f"Mise: {item['resource']} ({item['profile']})")
+        lines.append(f"Mise: {item['resource']}")
     if entry.get("trial"):
         lines.append("Verification pending: " + entry["trial"]["note"])
     if fix["change"]:
@@ -423,7 +429,7 @@ def conflicts(data, entry):
 def managed(data, entry):
     resources = []
     for item in entry.get("persistence", []):
-        key = item["profile"] + ":" + item["resource"]
+        key = item["resource"]
         state = data.get("declarations", {}).get(key, "unknown")
         if state == "declared" and item.get("package") and item["package"] not in data["versions"]:
             state = "notInstalled"
@@ -451,7 +457,7 @@ def status(data, entry, files):
         return "modified"
     if "unavailable" in files.values():
         return "unchecked"
-    if any(item["state"] in ("absent", "inactive", "notInstalled") for item in managed(data, entry)):
+    if any(item["state"] in ("absent", "notInstalled") for item in managed(data, entry)):
         return "persistence"
     if conflicts(data, entry):
         return "conflict"
@@ -634,9 +640,9 @@ def apply_check(data, result):
             if not entry.get("trial") and state != "unchanged" and entry.get("lastDrift", {}).get(path) != state:
                 events.append((entry, path, state))
         for item in entry.get("persistence", []):
-            key = item["profile"] + ":" + item["resource"]
+            key = item["resource"]
             current = result["declarations"].get(key)
-            if not entry.get("trial") and current in ("absent", "inactive") and data.get("declarations", {}).get(key) != current:
+            if not entry.get("trial") and current == "absent" and data.get("declarations", {}).get(key) != current:
                 events.append((entry, item["resource"], "providerChanged"))
         if files.get(entry["id"]):
             entry["lastDrift"] = files[entry["id"]]
@@ -745,7 +751,7 @@ def dispatch(data, request):
         values = request.get("values")
         if values is None:
             drafts.pop(key, None)
-        elif isinstance(values, dict) and all(k in ("title", "notes", "links", "packages", "change", "targets",
+        elif isinstance(values, dict) and all(k in ("scope", "title", "notes", "links", "packages", "change", "targets",
                                                     "rollback", "verify", "summary", "search", "classification")
                                              and isinstance(v, str) and len(v) <= 4000 for k, v in values.items()):
             drafts[key] = {"values": values, "original": request.get("expected")}
@@ -844,6 +850,35 @@ def read_cache(path):
     return cache
 
 
+def combine_registries(local, shared):
+    if not isinstance(shared, dict) or shared.keys() != {"entries"} or not isinstance(shared["entries"], list):
+        raise Problem("badShared")
+    records = deepcopy(local)
+    overlays = records.pop("overlays", {})
+    entries = records["entries"]
+    for entry in entries:
+        entry["scope"] = "local"
+    for portable in shared["entries"]:
+        if (not isinstance(portable, dict) or portable.keys() - set(SHARED_FIELDS)
+                or not {"id", "title", "notes", "links", "packages"} <= portable.keys()
+                or not re.fullmatch("[0-9a-f]{32}", portable["id"])):
+            raise Problem("badShared")
+        overlay = overlays.pop(portable["id"], {})
+        entries.append({"stage": "investigating", "fix": deepcopy(EMPTY_FIX),
+                        **overlay, **portable, "scope": "shared"})
+    # A deletion on another computer must not erase this machine's rollback instructions.
+    for key, overlay in overlays.items():
+        entries.append({"id": key, "notes": "", "links": [], "packages": {},
+                        **overlay, "scope": "local", "detached": True})
+    if len({entry["id"] for entry in entries}) != len(entries):
+        raise Problem("duplicateId")
+    for entry in entries:
+        for record in [entry, *entry.get("history", [])]:
+            if "persistence" in record:
+                record["persistence"] = evidence.persistence(record["persistence"])
+    return records
+
+
 def merge_state(records, cache):
     # Pre-1.4 records include the entire cache. Trust that snapshot if a
     # previous migration stopped after writing cache.json.
@@ -874,6 +909,7 @@ def merge_state(records, cache):
 
 def split_state(data):
     records = {"daily": data["daily"], "entries": []}
+    shared = {"entries": []}
     cache = {key: data[key] for key in CACHE_FIELDS if key in data}
     cache["entries"] = {}
     for entry in data["entries"]:
@@ -882,8 +918,17 @@ def split_state(data):
         for key in LOCAL_FIELDS:
             if key in record:
                 cache["entries"][entry["id"]][key] = record.pop(key)
-        records["entries"].append(record)
-    return records, cache
+        scope = record.pop("scope", "local")
+        detached = record.pop("detached", False)
+        if scope == "local" and (not detached or any(record.get(k) for k in INVESTIGATION_FIELDS)):
+            records["entries"].append(record)
+            continue
+        portable = {key: record.pop(key) for key in SHARED_FIELDS if key in record}
+        if scope == "shared":
+            shared["entries"].append(portable)
+        if record != {"stage": "investigating", "fix": EMPTY_FIX}:
+            records.setdefault("overlays", {})[entry["id"]] = {"title": entry["title"], **record}
+    return records, shared, cache
 
 
 def write_json(path, data):
@@ -898,22 +943,61 @@ def write_json(path, data):
             temp.unlink(missing_ok=True)
 
 
+def read_registry(path):
+    try:
+        records = json.loads(path.read_text())
+    except FileNotFoundError:
+        return None
+    if not isinstance(records, dict) or not isinstance(records.get("entries"), list):
+        raise Problem("localError")
+    return records
+
+
+def finish_transfer(pending, path, shared_path):
+    # A move changes two files. Resume interrupted writes under the same lock,
+    # but never overwrite a newer copy delivered by an external sync.
+    transfer = json.loads(pending.read_text())
+    for target in (shared_path, path):
+        before, after = transfer[target.name]
+        current = read_registry(target)
+        if current != after:
+            if current != before:
+                raise Problem("stale")
+            write_json(target, after)
+    pending.unlink()
+
+
 @contextmanager
 def registry():
     os.umask(0o077)
     STATE.mkdir(parents=True, exist_ok=True)
     path = STATE / "registry.json"
+    shared_path = STATE / "shared.json"
     cache_path = STATE / "cache.json"
+    pending = STATE / ".transfer"
     with (STATE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        records = json.loads(path.read_text()) if path.exists() else {"entries": [], "daily": True}
+        if pending.exists():
+            finish_transfer(pending, path, shared_path)
+        records = read_registry(path)
+        shared = read_registry(shared_path)
         cache = read_cache(cache_path)
-        data = merge_state(records, cache)
+        combined = combine_registries(records or {"entries": [], "daily": True}, shared or {"entries": []})
+        data = merge_state(combined, cache)
         yield data
-        updated, runtime = split_state(data)
+        updated, portable, runtime = split_state(data)
+        write_local = updated != records
+        write_shared = portable != shared and (shared is not None or bool(portable["entries"]))
+        if (write_local or write_shared) and (read_registry(path) != records or read_registry(shared_path) != shared):
+            raise Problem("stale")
         if runtime != cache:
             write_json(cache_path, runtime)
-        if updated != records:
+        if write_local and write_shared:
+            write_json(pending, {path.name: [records, updated], shared_path.name: [shared, portable]})
+            finish_transfer(pending, path, shared_path)
+        elif write_shared:
+            write_json(shared_path, portable)
+        elif write_local:
             write_json(path, updated)
 
 

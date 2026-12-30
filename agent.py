@@ -55,8 +55,8 @@ def strings(values):
 def save(data, entry, args, fields, captured):
     command = args.command
     allowed = {
-        "add": {"title", "notes", "links", "packages", "search"},
-        "update": {"title", "notes", "links", "packages", "persistence", "search"},
+        "add": {"title", "notes", "links", "packages", "search", "scope"},
+        "update": {"title", "notes", "links", "packages", "persistence", "search", "scope"},
         "fix": {"change", "targets", "rollback", "verify", "original", "persistence"},
         "resolve": {"verification"},
     }
@@ -90,6 +90,7 @@ def save(data, entry, args, fields, captured):
         raise tracker.Problem("Expected individual references and a package-to-version object")
     key = tracker.edit(data, {
         "id": entry.get("id"), "stage": stage,
+        "scope": fields.get("scope", entry.get("scope", "local")),
         "replaceFix": command == "fix", "allowDuplicate": getattr(args, "distinct", False),
         **({"search": fields["search"]} if "search" in fields else {}),
         **({"persistence": fields["persistence"]} if "persistence" in fields else {}),
@@ -152,8 +153,8 @@ def parser():
         if name == "restore":
             sub.add_argument("--verified", action="store_true", required=True)
     for command, description in {
-        "add": 'Start investigating. JSON: {"title":"...", "notes":"...", "links":["owner/repo#1"], "packages":{"name":"1.0","unknown":""}}',
-        "update": 'Patch add fields or active persistence: [{"resource":"pkgbuild:owner/repo","profile":"laptop","package":"name"}]. Collections replace in full. Optional search: public GitHub query sent on checks (empty disables).',
+        "add": 'Start investigating. JSON: {"title":"...", "scope":"local", "notes":"...", "links":["owner/repo#1"], "packages":{"name":"1.0","unknown":""}}. Use "shared" to share the investigation, not the local fix.',
+        "update": 'Patch add fields, scope (local or shared), or active persistence: [{"resource":"pkgbuild:owner/repo","package":"name"}]. Collections replace in full. Optional search: public GitHub query sent on checks (empty disables).',
         "fix": 'Run research ID before activation. Record the applied fix. JSON: {"change":"...", "targets":["/path"], "rollback":"...", "verify":"...", "original":"backup or prior values"}',
         "resolve": 'Record a verified resolution, without changing the system. JSON: {"verification":"result"}',
     }.items():
@@ -210,7 +211,7 @@ def execute(args, stream):
             raise tracker.Problem("Expected a JSON object")
     with tracker.registry() as data:
         if args.command == "list":
-            return [dict(id=e["id"], title=e["title"], stage=e["stage"],
+            return [dict(id=e["id"], title=e["title"], stage=e["stage"], scope=e["scope"],
                          researchStatus=e.get("research", {}).get("outcome", "unsearched")) for e in data["entries"]
                     if not args.active or e["stage"] == "active"]
         if args.command == "review":

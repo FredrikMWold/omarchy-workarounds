@@ -21,6 +21,13 @@ JSON object on stdin via a quoted heredoc. Keep secrets out of records.
 
 ## Investigate or register
 
+- `add` defaults to `"scope":"local"`. Use `"scope":"shared"` on `add` or
+  `update` only for approved cross-computer investigations. Check `show ID`
+  before editing: shared titles, notes, links, research and package thresholds
+  sync to other computers. Keep host evidence in local fix details and reports.
+  Verify each computer independently; a shared investigation does not prove
+  the fix is installed here. Changing shared scope to local removes the
+  investigation from other computers; confirm before doing so.
 - Reuse a matching open record. `add` starts an investigation; `update ID`
   patches selected fields. Merge existing links and packages before writing
   either collection. Open `notes` with the current conclusion in one or two
@@ -91,9 +98,9 @@ return the evidence without writing.
    Ask before creating or publishing repositories, editing declarations,
    installing, or changing tracking. Do not create a workaround provider.
 4. Record the verified `persistence` array through `fix` or `update`. Merge
-   existing entries. Each object names the exact `resource`, `profile`
-   (`shared` for config.toml, e.g. `laptop` for config.laptop.toml), and
-   optional installed `package`. Use `dotfiles:~/path` for a tracked path or
+   existing entries. Each object names the exact `resource` and optional
+   installed `package`. Active configs determine the declaration; keep profile
+   names out of records. Use `dotfiles:~/path` for a tracked path or
    `settings:omarchy.section.key` for a setting. Keep host facts out of shared
    records. Use `--mode /absolute/path` for permission changes. Run `check`
    and confirm `show ID` reflects both the declaration and installed state.
@@ -112,8 +119,9 @@ return the evidence without writing.
    for the specific removal before changing anything. Preserve unrelated edits;
    stop on ambiguous ownership. Never execute rollback text as a script.
 3. Check shared targets and retire any provider declaration in the approved
-   scope so bootstrap cannot reapply the fix. Removing a declaration does not
-   uninstall a package. For a trial, agree how to prevent reapplication.
+   scope so bootstrap cannot reapply the fix. Removing a declaration alone
+   does not uninstall a package, but a configured Bootstrap prune hook can.
+   Preview affected removals first. For a trial, agree how to prevent reapplication.
    After actual disablement or removal use `trial ID --removed` with a `note`
    describing what changed and tests outstanding. It records, not executes.
    Verify without the workaround. If a reboot or user test is needed leave

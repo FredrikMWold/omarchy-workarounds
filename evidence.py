@@ -46,13 +46,17 @@ def packages(names):
 def persistence(items):
     if not isinstance(items, list) or len(items) > 20:
         raise ValueError("Expected up to 20 mise resources")
+    resources = []
     for item in items:
         if (not isinstance(item, dict) or set(item) - {"resource", "profile", "package"}
-                or not re.fullmatch(r"[\w.-]{1,64}", item.get("profile", ""))
                 or not re.fullmatch(r"[a-z][a-z0-9-]{0,49}:[\w./~@:+-]{1,240}", item.get("resource", ""))
                 or ("package" in item and not re.fullmatch(r"[a-z0-9@_+][a-z0-9@_.+-]{0,99}", item["package"]))):
-            raise ValueError("Expected a mise resource, profile and optional package")
-    return items
+            raise ValueError("Expected a mise resource and optional package")
+        # Older registries recorded the config name alongside the resource.
+        resource = {key: value for key, value in item.items() if key != "profile"}
+        if resource not in resources:
+            resources.append(resource)
+    return resources
 
 
 def configs():
@@ -71,12 +75,11 @@ def configs():
         match = re.fullmatch(r"config(?:\.([\w.-]+))?\.toml", path.name)
         if path.parent != directory or not match:
             continue
-        profile = match[1] or "shared"
         try:
             with path.open("rb") as stream:
-                seen[profile] = tomllib.load(stream)
+                seen[source] = tomllib.load(stream)
         except (ValueError, OSError):
-            seen[profile] = None
+            seen[source] = None
     return seen
 
 
@@ -95,14 +98,14 @@ def providers(entry):
         match = re.fullmatch(r"(?:https://github\.com/|git@github\.com:)([\w.-]+/[\w.-]+)", url.strip())
         if match:
             origins.add(match[1].removesuffix(".git").lower())
-    for profile, config in (configs() or {}).items():
+    for config in (configs() or {}).values():
         if not config:
             continue
         for key in config.get("bootstrap", {}).get("packages", {}):
             provider, _, repo = key.partition(":")
             if not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
                 continue
-            item = {"profile": profile, "resource": key}
+            item = {"resource": key}
             if provider == "omarchy-plugin" and repo.lower() in origins:
                 candidates.append(item)
             if provider == "pkgbuild":
@@ -117,32 +120,30 @@ def providers(entry):
     return persistence(candidates)
 
 
+def declares(config, key):
+    bootstrap = config.get("bootstrap", {})
+    provider, name = key.split(":", 1)
+    if provider == "dotfiles":
+        return name in config.get("dotfiles", {})
+    if provider == "settings":
+        value = bootstrap.get("settings", {})
+        for segment in name.split("."):
+            value = value.get(segment) if isinstance(value, dict) else None
+        return value is not None
+    return key in bootstrap.get("packages", {})
+
+
 def declarations(items):
     seen = configs() if items else None
-    if seen is None:
+    if not seen:
         return {}
     results = {}
     for item in items:
-        scope, key = item["profile"], item["resource"]
-        label = scope + ":" + key
-        if scope not in seen:
-            results[label] = "inactive"
-            continue
-        config = seen[scope]
-        if config is None:
-            continue
-        bootstrap = config.get("bootstrap", {})
-        provider, name = key.split(":", 1)
-        if provider == "dotfiles":
-            declared = name in config.get("dotfiles", {})
-        elif provider == "settings":
-            value = bootstrap.get("settings", {})
-            for segment in name.split("."):
-                value = value.get(segment) if isinstance(value, dict) else None
-            declared = value is not None
-        else:
-            declared = key in bootstrap.get("packages", {})
-        results[label] = "declared" if declared else "absent"
+        key = item["resource"]
+        if any(declares(config, key) for config in seen.values() if config is not None):
+            results[key] = "declared"
+        elif None not in seen.values():
+            results[key] = "absent"
     return results
 
 

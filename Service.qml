@@ -149,6 +149,7 @@ Item {
     }
   }
   StateFile { path: root.stateDir + "/registry.json" }
+  StateFile { path: root.stateDir + "/shared.json" }
   StateFile { path: root.stateDir + "/cache.json" }
   FileView {
     path: root.tracking && root.snapshot.daily ? "/var/log/pacman.log" : ""

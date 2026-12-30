@@ -232,7 +232,7 @@ class TrackerTests(unittest.TestCase):
         path = tracker.STATE / "hook"
         path.write_text("test")
         path.chmod(0o644)
-        item = {"resource": "pkgbuild:org/my-fix", "profile": "laptop", "package": "my-fix"}
+        item = {"resource": "pkgbuild:org/my-fix", "package": "my-fix"}
         key = self.cli("add", payload={"title": "Suspend"})["id"]
         self.cli("research", key, payload={"outcome": "none", "summary": "No vendor reports"})
         self.cli("fix", key, "--mode", str(path), payload={"targets": [str(path)], "change": "disable",
@@ -266,9 +266,89 @@ class TrackerTests(unittest.TestCase):
                 patch("evidence.output", return_value="other-package\n") as output:
             self.assertEqual(evidence.providers(entry), [])
             output.return_value = "my-fix\n"
-            self.assertEqual(evidence.providers(entry), [{"profile": "laptop", "package": "my-fix", "resource": resource}])
+            self.assertEqual(evidence.providers(entry), [{"package": "my-fix", "resource": resource}])
             receipt.unlink()
             self.assertEqual(evidence.providers(entry), [])
+
+    def test_shared_research_and_independent_fixes_on_two_computers(self):
+        key = tracker.run({**self.request, "search": "public query"})["selected"]
+        self.cli("add", payload={"title": "Hardware only"})
+        self.cli("update", key, payload={"scope": "shared", "notes": "Portable findings"})
+        self.cli("trial", key, "--removed", payload={"note": "Laptop reboot pending"})
+        shared = tracker.STATE / "shared.json"
+        portable = shared.read_bytes()
+        self.assertEqual(len(json.loads(portable)["entries"]), 1)
+        for text in ("Hardware only", "Testing", "Laptop reboot", "Override", "public query", "targets"):
+            self.assertNotIn(text, portable.decode())
+        with tempfile.TemporaryDirectory() as desktop, patch.object(tracker, "STATE", Path(desktop)):
+            incoming = tracker.STATE / "shared.json"
+            incoming.write_bytes(portable)
+            record = self.cli("show", key)
+            self.assertEqual((record["scope"], record["stage"], record["researchStatus"]),
+                             ("shared", "investigating", "matched"))
+            self.assertEqual(record["fix"]["targets"], [])
+            self.assertNotIn("trial", record)
+            self.cli("fix", key, payload={"change": "Desktop fix", "targets": ["desktop.conf"],
+                                         "rollback": "Undo here", "verify": "Test here"})
+            self.cli("resolve", key, "--verified", payload={"verification": "Desktop works"})
+            self.assertEqual(incoming.read_bytes(), portable)
+            self.cli("update", key, payload={"notes": "Upstream change"})
+            shared.write_bytes(incoming.read_bytes())
+        record = self.cli("show", key)
+        self.assertEqual(record["notes"], "Upstream change")
+        self.assertEqual(record["trial"]["note"], "Laptop reboot pending")
+        self.assertEqual(record["fix"]["rollback"], self.request["rollback"])
+        self.assertEqual(len(self.cli("list")), 2)
+
+    def test_shared_removal_and_restore_preserve_local_rollback(self):
+        key = tracker.run({**self.request, "scope": "shared"})["selected"]
+        shared = tracker.STATE / "shared.json"
+        portable = shared.read_bytes()
+        shared.unlink()
+        record = self.cli("show", key)
+        self.assertEqual(record["scope"], "local")
+        self.assertEqual(record["fix"]["rollback"], self.request["rollback"])
+        self.assertFalse(shared.exists())
+        shared.write_bytes(portable)
+        self.assertEqual(self.cli("show", key)["scope"], "shared")
+        self.cli("update", key, payload={"scope": "local"})
+        self.assertEqual(json.loads(shared.read_text())["entries"], [])
+        self.assertEqual(self.cli("show", key)["fix"], record["fix"])
+
+    def test_scope_change_recovers_interruption_and_rejects_stale_edits(self):
+        local = self.cli("add", payload={"title": "Switch panels"})
+        key = local["id"]
+        write = tracker.write_json
+
+        def interrupt(path, data):
+            if path.name == "registry.json":
+                raise OSError("interrupted")
+            write(path, data)
+
+        with patch("tracker.write_json", side_effect=interrupt), self.assertRaises(OSError):
+            self.cli("update", key, payload={"scope": "shared"})
+        self.assertEqual(self.cli("show", key)["scope"], "shared")
+        with self.assertRaisesRegex(tracker.Problem, "stale"):
+            tracker.run({"action": "delete", "id": key, "expected": local})
+        tracker.run({"action": "delete", "id": key})
+        tracker.run({"action": "undo"})
+        self.assertEqual(self.cli("show", key)["scope"], "shared")
+
+    def test_legacy_ownership_follows_resources_across_config_moves(self):
+        key = tracker.run(self.request)["selected"]
+        path = tracker.STATE / "registry.json"
+        legacy = json.loads(path.read_text())
+        resource = "omarchy-plugin:org/tool"
+        legacy["entries"][0]["persistence"] = [{"profile": "old", "resource": resource}]
+        path.write_text(json.dumps(legacy))
+        configs = {"other": {}, "new": {"bootstrap": {"packages": {resource: "latest"}}}}
+        with patch("evidence.configs", return_value=configs):
+            self.cli("check")
+            self.assertEqual(self.cli("show", key)["managed"], [{"resource": resource, "state": "declared"}])
+            self.assertNotIn("profile", path.read_text())
+            del configs["new"]
+            self.cli("check")
+            self.assertEqual(self.cli("show", key)["managed"][0]["state"], "absent")
 
     def test_local_activity_drafts_snooze_and_undo_do_not_leak_into_registry(self):
         key = self.cli("add", payload={"title": "Suspend"})["id"]

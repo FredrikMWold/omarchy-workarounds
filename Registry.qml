@@ -165,6 +165,7 @@ FocusScope {
     restoring = true
     const v = draft.values
     original = draft.original
+    share.checked = (v.scope || original?.scope) === "shared"
     titleField.text = v.title
     notes.value = v.notes
     links.value = v.links
@@ -195,7 +196,7 @@ FocusScope {
 
   function values() {
     return form === "resolve" ? {verification: verification.value, removed: removed.checked}
-      : {title: titleField.text, notes: notes.value, links: links.value, packages: packages.value,
+      : {scope: share.checked ? "shared" : "local", title: titleField.text, notes: notes.value, links: links.value, packages: packages.value,
          summary: findings.value, search: queryField.text, classification: JSON.stringify(roles),
          change: change.value, targets: targets.value, rollback: rollback.value, verify: verify.value}
   }
@@ -207,6 +208,7 @@ FocusScope {
       verification.value = ""
       removed.checked = false
     } else {
+      share.checked = e?.scope === "shared"
       titleField.text = e ? e.title : ""
       notes.value = e ? e.notes : ""
       links.value = e ? e.links.join("\n") : ""
@@ -230,10 +232,14 @@ FocusScope {
     if (kind === "resolve") verification.focusField()
     else titleField.forceActiveFocus()
   }
-  function save(investigate = false, distinct = false) {
+  function save(investigate = false, distinct = false, confirmed = false) {
     if (root.tracker.busy) return
     if (similar && !distinct) {
       ask("duplicate", "saveAnyway", () => save(investigate, true))
+      return
+    }
+    if (form === "edit" && original?.scope === "shared" && !share.checked && !confirmed) {
+      ask("unshareConfirm", "unshare", () => save(investigate, distinct, true))
       return
     }
     draftTimer.stop()
@@ -501,7 +507,7 @@ FocusScope {
         Layout.fillWidth: false
         color: tile.urgent ? Commons.Color.accent : root.dim
         font.bold: tile.urgent
-        text: root.summary(tile.modelData)
+        text: tile.modelData.scope === "shared" ? strings.t("sharedStatus").arg(root.summary(tile.modelData)) : root.summary(tile.modelData)
       }
     }
     MouseArea {
@@ -627,7 +633,7 @@ FocusScope {
         visible: root.entry?.stage !== "active"
         text: strings.t("delete")
         foreground: Commons.Color.urgent
-        onClicked: root.ask("deleteConfirm", "delete", () => {
+        onClicked: root.ask(root.entry?.scope === "shared" ? "deleteSharedConfirm" : "deleteConfirm", "delete", () => {
           root.send("delete")
           root.navigate("")
         })
@@ -763,6 +769,7 @@ FocusScope {
             !record.links.includes(ref) && !suggestions.includes(ref))
           readonly property string outcome: record.research?.outcome || "unsearched"
           readonly property var history: (record.history || []).filter(h => h.fix?.change || h.resolution || h.restored)
+          Caption { text: strings.t(detail.record.scope === "shared" ? "sharedInvestigation" : "thisComputer") }
           Label {
             color: root.attention(detail.record) ? Commons.Color.accent : root.dim
             text: detail.record.trial ? strings.t("status.trial")
@@ -910,7 +917,7 @@ FocusScope {
                 spacing: 0
                 Label { text: ownerRow.modelData.resource }
                 Caption {
-                  text: [ownerRow.modelData.profile, strings.t("owner." + ownerRow.modelData.state),
+                  text: [strings.t("owner." + ownerRow.modelData.state),
                     ownerRow.modelData.package && root.tracker.snapshot.versions[ownerRow.modelData.package]].filter(Boolean).join("  ")
                 }
               }
@@ -1221,6 +1228,18 @@ FocusScope {
             text: strings.t("similar").arg(root.similar?.title || "")
             color: Commons.Color.accent
           }
+          RowLayout {
+            Label { text: strings.t("shareInvestigation") }
+            ToggleSwitch {
+              id: share
+              activeFocusOnTab: true
+              hasCursor: activeFocus
+              Keys.onReturnPressed: checked = !checked
+              Keys.onSpacePressed: checked = !checked
+              onToggled: checked = !checked
+            }
+          }
+          Caption { text: strings.t(share.checked ? "shareHint" : "thisComputer") }
           Field { id: notes; label: strings.t("notes") }
           Field { id: links; label: strings.t("links"); hint: "owner/repo#123" }
           Repeater {

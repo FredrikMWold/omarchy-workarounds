@@ -25,6 +25,17 @@ To let coding agents use it, install the skill and the `workarounds` command:
 
 ## Investigating a problem
 
+New problems default to **This computer only**. Turn on **Share investigation**
+in the editor, or pass `"scope": "shared"` to `add` or `update`. Review the
+title, notes, links, research and package thresholds first: those fields travel
+to other computers. Changes to them are shared in both directions. The fix,
+its targets, history, trial and resolution belong to this computer. A second
+computer sees the same investigation without assuming a fix is installed.
+
+Turn sharing off (`"scope": "local"`) to keep the investigation here and
+remove it from the shared registry. Deleting or unsharing an investigation
+does not uninstall anything or discard another computer's local rollback steps.
+
 **Save & investigate** asks the agent to look up the original diagnosis,
 upstream and distribution reports. **Investigate** is also available on
 active fixes. A refresh, a pasted link or an agent progress message does not
@@ -77,12 +88,12 @@ Inspect the suggestions, then record the confirmed resources using `update ID`
 or `fix ID`. Both accept a `persistence` array, for example:
 
 ```json
-{"persistence":[{"resource":"pkgbuild:owner/repo","profile":"laptop","package":"sleep-fix"}]}
+{"persistence":[{"resource":"pkgbuild:owner/repo","package":"sleep-fix"}]}
 ```
 
-`shared` refers to `config.toml`; `laptop` to `config.laptop.toml`. The check
-reads selected global mise configs, not the Mise panel. It never runs bootstrap.
-An absent declaration, inactive profile, missing package or changed target
+The check looks for each resource across the active global mise configs,
+not the Mise panel. It never runs bootstrap. Older references are migrated
+without retaining profile names. An absent declaration, missing package or changed target
 needs review. `--mode` monitors file permissions separately from `--hash`.
 
 **Rollback preview** shows the recorded procedure. The interactive agent
@@ -124,11 +135,17 @@ its reference. Drafts stay local; the most recent deletion is undoable for
 
 ## Data
 
-Everything is in `~/.local/state/omarchy/workarounds/`. `registry.json` holds your
-records and can be tracked with a profile-specific dotfile manager. Keep
-`cache.json` (including drafts, activity, observed versions, notification
-preferences and undo data) and locks local. No mise plugin or provider is required.
-Panel saves are local. With daily checks enabled, the plugin refreshes
+Everything is in `~/.local/state/omarchy/workarounds/`. Track individual files,
+not the directory. No mise plugin or provider is required.
+
+- `shared.json`: sync between computers for shared investigations.
+- `registry.json`: keep a separate version per computer. Holds local records,
+  local details for shared investigations (keyed by ID), and the daily check preference.
+- `cache.json`: never sync. Includes drafts, activity, search queries, observed
+  versions, notification preferences and undo data. Locks and the temporary
+  `.transfer` recovery file also stay local.
+
+With daily checks enabled, the plugin refreshes
 GitHub and package data in the background after saving and when due.
 With checks disabled, refresh manually. Following a thread is always explicit.
 
