@@ -51,7 +51,7 @@ def run(key, automatic=False):
         context = public_context(data, entry)
         if data.get("activity", {}).get(key, {}).get("state") == "running":
             raise tracker.Problem("busy")
-        tracker.report(data, {"id": key, "state": "running"})
+        tracker.report(data, {"id": key, "state": "running", "task": "summary"})
         token = data["activity"][key]["token"]
     try:
         note, state = summarize(context), "done"

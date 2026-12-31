@@ -63,6 +63,11 @@ return the evidence without writing.
 
 ### Apply or adopt
 
+- **Apply workaround includes persistence.** Plan the fix, mise ownership,
+  scope and full teardown together before changing the system. A successful
+  functional test alone is not completion. Follow Persistence and ownership
+  below for Apply and Review mise setup. Adoption is documentation only unless
+  the user separately approves changes.
 - When asked to implement, apply the smallest reversible fix and verify its
   intended effect. Register the actual changes with `fix ID` including exact
   file paths, services or commits, original values or backup locations, selective
@@ -85,15 +90,20 @@ return the evidence without writing.
 1. For an existing fix, inspect `providers ID`. It matches `pkgbuild` receipts
    to pacman-owned targets. Verify candidates and their scope; an empty list
    does not prove the fix is unmanaged.
-2. Prefer the existing owner. Use existing settings, packages, units or
-   approved dotfile tracking for configuration. Leave experiments local.
-3. For a system fix needing its own files or upgrade hooks, prefer the
-   existing `pkgbuild` provider. Propose a dedicated repository, PKGBUILD,
-   dependencies, checksums, selective uninstall and verification. Avoid
-   replacing files owned by another package. Use `pkgbuild:owner/repo` in
-   the approved profile's `[bootstrap.packages]`. Preview bootstrap first.
-   Ask before creating or publishing repositories, editing declarations,
-   installing, or changing tracking. Do not create a workaround provider.
+2. For configuration changes, use the existing owner, mise settings or
+   approved dotfile tracking. Confirm the shared or machine-specific scope.
+   Obtain approval before creating or publishing a repository, editing
+   declarations, installing, removing, or changing tracking.
+3. **Scripts, services and hooks:** default to a dedicated repository and
+   the existing `pkgbuild` provider. Include dependencies and checksums.
+   Make pacman own the files and startup links. Handle activation, upgrades
+   and teardown, including stopping running services on removal. Pacman runs
+   scriptlets as root: target the correct system or user manager, preserve
+   overrides and avoid writing into home directories. Test the package and
+   teardown in isolation. Declare `pkgbuild:owner/repo` in the approved
+   `[bootstrap.packages]`, preview and apply only that resource via mise.
+   On migration, back up local files and check for drift before switching.
+   Confirm the packaged service is running and starts on the next login.
 4. Record the verified `persistence` array through `fix` or `update`. Merge
    existing entries. Each object names the exact `resource` and optional
    installed `package`. Active configs determine the declaration; keep profile
@@ -104,6 +114,14 @@ return the evidence without writing.
    Shared fixes publish PKGBUILD resource names, not paths or profile names.
    `deployment: bootstrap` means mise reports an install or update is needed
    here. Preview it and ask before applying. `installed` is not a functional test.
+5. For PKGBUILDs include `package`, verify `providers ID` matches the exact
+   resource and pacman-owned targets, and record how to retire the declaration,
+   preview pruning and verify teardown. The fix must work without Workarounds.
+   Include `"task":"implement"` or `"task":"persist"` in each `report ID`.
+   Confirm `activity.state` actually became `done`. If approval or verification
+   is missing, report `waiting` with the next step. Only for a temporary
+   experiment explicitly approved by the user, include `localOnlyReason` in
+   the completion report with the approval, reason and cleanup plan.
 
 ## Review or remove
 

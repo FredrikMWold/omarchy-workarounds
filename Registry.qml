@@ -270,7 +270,7 @@ FocusScope {
     const prompt = Agent.prompt(action, currentId)
     if (!prompt) return
     if (currentId && tracker.snapshot.activity?.[currentId]?.state === "running") return
-    if (currentId) tracker.run({action: "report", id: currentId, state: "running", note: ""})
+    if (currentId) tracker.run({action: "report", id: currentId, task: action, state: "running", note: ""})
     Quickshell.execDetached(["omarchy-agent-prompt", prompt])
     dismiss()
   }
@@ -819,7 +819,7 @@ FocusScope {
             }
             Label {
               visible: !!text
-              text: detail.job?.note || ""
+              text: detail.job?.persistenceRequired ? strings.t("persistenceRequired") : detail.job?.note || ""
               maximumLineCount: root.opened.includes("report") ? 200 : 3
               elide: Text.ElideRight
               id: agentReport
@@ -927,7 +927,9 @@ FocusScope {
             name: "ownership"
             visible: detail.record.stage === "active" || (detail.record.stage !== "resolved" && detail.owners.length > 0)
             note: detail.owners.length ? strings.t("mise").arg(detail.owners.map(p => p.resource.split(":")[0])
-              .filter((name, i, all) => all.indexOf(name) === i).join(", ")) : strings.t("localOnly")
+              .filter((name, i, all) => all.indexOf(name) === i).join(", "))
+              : detail.record.localOnlyReason ? strings.t("thisComputer") : strings.t("localOnly")
+            Label { visible: !!text; text: detail.record.localOnlyReason || "" }
             Repeater {
               model: detail.owners
               delegate: ColumnLayout {

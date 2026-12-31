@@ -89,6 +89,18 @@ automatically reverted. For other changes use `fix --help`.
 
 ## Persistence and retirement
 
+**Apply workaround** and **Review mise setup** include persistence. Use the
+existing mise owner for configuration changes. For standalone scripts, services
+or hooks, prefer a dedicated PKGBUILD with package-owned activation and teardown.
+Preview changes and get approval before deployment. Workarounds is not a runtime
+dependency of the installed fix.
+
+An agent reporting completion for either task must have an active fix with
+checked mise declarations. PKGBUILDs also need a package name, install receipt
+and matching pacman-owned target. Otherwise the report stays **Needs input**.
+An explicitly approved temporary experiment can instead record its reason and
+cleanup plan in `localOnlyReason` on the completion report.
+
 `workarounds providers ID` suggests existing mise declarations from package
 ownership with a matching PKGBUILD receipt.
 Inspect the suggestions, then record the confirmed resources using `update ID`

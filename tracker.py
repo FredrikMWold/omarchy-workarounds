@@ -208,6 +208,8 @@ def edit(data, request):
         entry.pop("snooze", None)
     if stage != "resolved" and "persistence" in request:
         entry["persistence"] = evidence.persistence(request["persistence"])
+    if replacing or entry.get("persistence"):
+        entry.pop("localOnlyReason", None)
     if scope == "shared" and stage == "active" and ("sharedFix" not in entry or "persistence" in request):
         entry["sharedFix"] = portable_resources([p["resource"] for p in entry.get("persistence", [])
                                                 if re.fullmatch(PORTABLE_RESOURCE, p["resource"])])
@@ -759,7 +761,13 @@ def trial(data, request):
     return entry
 
 
-def report(data, request):
+def persistence_task(data, request):
+    previous = data.get("activity", {}).get(request["id"], {})
+    task = request.get("task", previous.get("task"))
+    return task if task in ("implement", "persist") else None
+
+
+def report(data, request, *, verified=False):
     entry = find(data, request)
     state, note = request["state"], request.get("note", "").strip()
     if state not in ("running", "waiting", "done", "failed", "dismiss") or len(note) > 2000:
@@ -768,7 +776,20 @@ def report(data, request):
     if state == "dismiss":
         activity.pop(entry["id"], None)
     else:
-        activity[entry["id"]] = {"state": state, "note": note, "at": int(time.time()), "token": uuid.uuid4().hex}
+        job = {"state": state, "note": note, "at": int(time.time()), "token": uuid.uuid4().hex}
+        task = persistence_task(data, request)
+        if task and state == "done" and not verified:
+            reason = request.get("localOnlyReason", "")
+            if not isinstance(reason, str) or len(reason) > 1000:
+                raise Problem("badEntry")
+            if (reason.strip() and entry["scope"] == "local" and entry["stage"] == "active"
+                    and not entry.get("persistence") and not entry.get("trial")):
+                entry["localOnlyReason"] = reason.strip()
+            else:
+                job.update(state="waiting", persistenceRequired=True, note="")
+        if task and job["state"] in ("running", "waiting"):
+            job["task"] = task
+        activity[entry["id"]] = job
     return entry
 
 

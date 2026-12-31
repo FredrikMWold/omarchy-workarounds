@@ -145,7 +145,7 @@ def parser():
                      '"incomplete" if blocked. Only upstream links can signal a fix.'),
         "trial": 'After approved removal: {"note":"What changed and what remains to test"}',
         "restore": 'After verified restoration: {"note":"Verification evidence"}',
-        "report": 'Agent progress: {"state":"running|waiting|done|failed","note":"Summary or next step"}',
+        "report": 'Agent progress: {"state":"running|waiting|done|failed","note":"Summary or next step"}. For Apply or mise setup, include task "implement" or "persist". Only for an explicitly approved local experiment include localOnlyReason with the approval and reason.',
     }.items():
         sub = commands.add_parser(name, description=description, help=description.split(":")[0].split(".")[0])
         sub.add_argument("id")
@@ -175,6 +175,40 @@ def parser():
             sub.add_argument("--verified", action="store_true", required=True,
                              help="Confirm approved removal (if applicable) and successful verification")
     return cli
+
+
+def verified_persistence(data, entry):
+    items = entry.get("persistence", [])
+    if entry["stage"] != "active" or entry.get("trial") or not items:
+        return False
+    resources = {item["resource"] for item in items}
+    if any(item["state"] not in ("declared", "installed")
+           for item in tracker.managed(data, entry) if item["resource"] in resources):
+        return False
+    declared = evidence.declarations(items)
+    if any(declared.get(item["resource"]) != "declared" for item in items):
+        return False
+    builds = [item for item in items if item["resource"].startswith("pkgbuild:")]
+    if builds:
+        owners = evidence.providers(entry)
+        if not all(item in owners for item in builds):
+            return False
+    return True
+
+
+def finish_report(request):
+    # Inspect mise and package ownership outside the panel's registry lock.
+    with tracker.registry() as data:
+        entry = tracker.find(data, request)
+        if not tracker.persistence_task(data, request):
+            return details(data, tracker.report(data, request))
+        previous = data.get("activity", {}).get(request["id"])
+    verified = verified_persistence(data, entry)
+    with tracker.registry() as current:
+        tracker.find(current, {"id": request["id"], "expected": entry})
+        if current.get("activity", {}).get(request["id"]) != previous:
+            raise tracker.Problem("stale")
+        return details(current, tracker.report(current, request, verified=verified))
 
 
 def execute(args, stream):
@@ -210,6 +244,11 @@ def execute(args, stream):
         fields = json.loads(payload)
         if not isinstance(fields, dict):
             raise tracker.Problem("Expected a JSON object")
+    if args.command == "report":
+        if not isinstance(fields.get("note"), str) or ("task" in fields and fields["task"] not in ("implement", "persist")):
+            raise tracker.Problem("Expected a note and optional implement or persist task")
+        if fields.get("state") == "done":
+            return finish_report({**fields, "id": args.id})
     with tracker.registry() as data:
         if args.command == "list":
             return [dict(id=e["id"], title=e["title"], stage=e["stage"], scope=e["scope"],

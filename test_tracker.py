@@ -524,6 +524,61 @@ class TrackerTests(unittest.TestCase):
         tracker.run({"action": "undo"})
         self.assertEqual(self.cli("show", key)["title"], "Suspend")
 
+    def test_apply_cannot_finish_without_checked_persistence(self):
+        key = tracker.run(self.request)["selected"]
+        tracker.run({"action": "report", "id": key, "state": "running", "task": "implement"})
+        self.cli("report", key, payload={"state": "waiting", "note": "Need approval"})
+        self.cli("report", key, payload={"state": "running", "note": "Installing"})
+        done = {"state": "done", "note": "Applied"}
+
+        def finish():
+            return self.cli("report", key, payload=done)["activity"]["state"]
+
+        self.assertEqual(finish(), "waiting")
+        item = {"resource": "pkgbuild:org/tool", "package": "tool"}
+        self.cli("update", key, payload={"persistence": [item]})
+        self.assertEqual(finish(), "waiting")
+        with patch("evidence.configs", return_value={"laptop": {"bootstrap": {"packages": {item["resource"]: "latest"}}}}):
+            self.versions.return_value = {}
+            self.cli("check")
+            self.assertEqual(finish(), "waiting")
+            self.versions.return_value = {"tool": "1.0-2"}
+            self.cli("check")
+            with patch("evidence.providers", return_value=[]) as owners:
+                self.assertEqual(finish(), "waiting")
+                owners.return_value = [item]
+                self.assertEqual(finish(), "done")
+
+    def test_local_only_exception_is_explicit_and_does_not_affect_reviews(self):
+        key = tracker.run(self.request)["selected"]
+        done = {"state": "done", "note": "Reviewed"}
+        self.assertEqual(self.cli("report", key, payload=done)["activity"]["state"], "done")
+        tracker.run({"action": "report", "id": key, "state": "running", "task": "implement"})
+        result = self.cli("report", key, payload={**done, "localOnlyReason": "User approved a one-day test"})
+        self.assertEqual(result["activity"]["state"], "done")
+        self.assertEqual(self.cli("show", key)["localOnlyReason"], "User approved a one-day test")
+        self.cli("update", key, payload={"persistence": [{"resource": "dotfiles:~/test"}]})
+        self.assertNotIn("localOnlyReason", self.cli("show", key))
+
+    def test_persist_task_rechecks_declarations_and_rejects_concurrent_edits(self):
+        item = {"resource": "dotfiles:~/test"}
+        key = tracker.run({**self.request, "persistence": [item]})["selected"]
+        done = {"task": "persist", "state": "done", "note": "Tracked"}
+        configs = {"laptop": {"dotfiles": {"~/test": {}}}}
+        with patch("evidence.configs", return_value=configs):
+            self.cli("check")
+        with patch("evidence.configs", return_value={"laptop": {}}):
+            self.assertEqual(self.cli("report", key, payload=done)["activity"]["state"], "waiting")
+
+        def concurrent_edit():
+            self.cli("update", key, payload={"notes": "New information"})
+            return configs
+
+        with patch("evidence.configs", side_effect=concurrent_edit), self.assertRaisesRegex(tracker.Problem, "stale"):
+            self.cli("report", key, payload=done)
+        with patch("evidence.configs", return_value=configs):
+            self.assertEqual(self.cli("report", key, payload=done)["activity"]["state"], "done")
+
     def test_duplicate_guard_and_shared_targets(self):
         key = tracker.run(self.request)["selected"]
         with self.assertRaisesRegex(tracker.Problem, "duplicate"):
